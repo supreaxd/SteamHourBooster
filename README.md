@@ -2,7 +2,7 @@
 
 > **Languages / Diller / Языки:** **English (Main)** · [🇹🇷 Türkçe](README.tr.md) · [🇷🇺 Русский](README.ru.md)
 
-A lightweight, feature-rich multi-account Steam hour booster, trading card idle manager, inventory seller, and trade consolidator with a modern **Prism UI & Live Liquid Glass** desktop interface built in **100% Rust** (`eframe` / `egui`, `window-vibrancy`, `steam-vent`).
+A lightweight, feature-rich multi-account Steam hour booster, trading card idle manager, inventory seller, and trade consolidator with a modern **Live Liquid Glass** desktop interface built in **100% Rust** (`eframe` / `egui`, `window-vibrancy`, `steam-vent`).
 
 ---
 
@@ -41,7 +41,7 @@ All credentials and session tokens are stored locally and encrypted with Windows
 
 # 🇹🇷 Türkçe Özet
 
-**SupBooster v1.4.0**, **Rust** ile geliştirilmiş modern **Prism UI & Canlı Liquid Glass** arayüzlü çoklu hesap Steam saat kasma, kart düşürme, toplu pazar satış ve takas birleştirme aracıdır.
+**SupBooster v1.4.0**, **Rust** ile geliştirilmiş modern **Canlı Liquid Glass** arayüzlü çoklu hesap Steam saat kasma, kart düşürme, toplu pazar satış ve takas birleştirme aracıdır.
 
 - **Canlı Liquid Glass & Blur Motoru:** Arkadaki pencereleri canlı blurlayan `Liquid Glass` ve `Blur` modları (`0.0–10.0` arası hassas slider), tüm 4 kenarda eşit optik cam bükülmesi, 8 yönlü kenarsız pencere boyutlandırma ve yüksek kontrastlı Aydınlık/Koyu tema.
 - **Oyunda Algılama, Waiting Modu & AFK Düzeltmesi:** Hesapta oyun açıkken turuncu ikonla otomatik duraklatma, bağlantı kesintilerinde `Waiting` bekleme modu ve çiftsiz AFK otomatik yanıt.
@@ -53,7 +53,7 @@ All credentials and session tokens are stored locally and encrypted with Windows
 
 # 🇷🇺 Краткое описание (Русский)
 
-**SupBooster v1.4.0** — быстрое десктоп-приложение на **Rust** с интерфейсом **Prism UI & Liquid Glass** для одновременного буста часов Steam, фарма коллекционных карточек, массовой продажи на Торговой площадке и сбора предметов на основной аккаунт.
+**SupBooster v1.4.0** — быстрое десктоп-приложение на **Rust** с интерфейсом **Liquid Glass** для одновременного буста часов Steam, фарма коллекционных карточек, массовой продажи на Торговой площадке и сбора предметов на основной аккаунт.
 
 - **Живой Liquid Glass и Blur:** Размытие реальных окон позади приложения (`Blur` / `Liquid Glass`, ползунок `0.0–10.0`), симметричное 26px преломление на всех 4 сторонах и изменение размера окна за края.
 - **Статус «В игре», режим Waiting и AFK:** Оранжевый индикатор при запущенной игре на аккаунте, автоповтор при сбое сети и корректные одиночные ответы AFK.
