@@ -1,41 +1,48 @@
-# 🚀 SupBooster v1.4.0 (Live Behind-Window Liquid Glass, Steam In-Game & AFK Fix, Trade Reliability)
+# 🚀 SupBooster v1.5.0 (Major Update — System & UI Overhaul: HyperGlass, Dashboard Stats, Inventory Sync, AutoSell, Import/Export & Sleep Guard)
 
-> **Languages / Diller / Языки:** **English (Main)** · [🇹🇷 Türkçe](#-türkçe-sürüm-notları-v140) · [🇷🇺 Русский](#-примечания-к-выпуску-v140)
+> **Languages / Diller / Языки:** **English (Main)** · [🇹🇷 Türkçe](#-türkçe-sürüm-notları-v150) · [🇷🇺 Русский](#-примечания-к-выпуску-v150)
 
-Welcome to **v1.4.0** of **SupBooster** (`SupBoost.exe`)! This release introduces a live behind-window **Liquid Glass & Blur** compositor with symmetric 4-edge optical refraction, native borderless window resizing, immediate Steam **In-Game (orange)** & **Waiting** state handling, an **AFK Auto-Responder** duplicate-message fix, and deeper **Steam Trade Consolidate** reliability fixes.
-
----
-
-### ✨ 1. Live Behind-Window Liquid Glass, Blur Slider & Borderless UX
-- **Live Behind-Window Blur Compositor (`backdrop.rs`):** Replaced static wallpaper-only blur with a live Windows `PrintWindow` + wallpaper compositor (with safe single-monitor Magnification fallback) so Liquid Glass and Blur modes smoothly frost actual windows behind SupBooster without multi-monitor crashes or scroll flicker.
-- **Refined `Blur` Mode & 0.0–10.0 Slider:** Renamed `Transparent` to `Blur` (preserving backward config compatibility) and added a fine-grained **Blur Intensity** slider (`0.0 = Clear`, `10.0 = Heavy`, default `6.0`) with a gentle progressive curve.
-- **Symmetric 4-Side Optical Glass Bending:** Added a 26px curved lens UV refraction mesh across top, bottom, left, and right edges paired with a 5-ring translucent perimeter meniscus shimmer, themed TopBar/StatusBar chrome, and +5px frame padding so borders never crowd text or icons.
-- **Native 8-Way Borderless Resizing:** Added Windows `WM_NCHITTEST` subclassing so all 4 edges and corners resize smoothly and support Aero Snap while leaving TopBar buttons untouched.
-
-### 🎮 2. Steam Session, In-Game Status & AFK Auto-Responder Fix
-- **Immediate In-Game Detection (Orange Status):** Subscribes to `CMsgClientPlayingSessionState` before sending `GamesPlayed`; if you are already playing a game on Steam, boosting pauses automatically with an orange In-Game indicator and resumes cleanly when you exit.
-- **Resilient Waiting / Reconnecting Fallback:** Transient Steam server discovery timeouts or connection drops now enter a `Waiting / Reconnecting` backoff state instead of stalling in an error state.
-- **AFK Duplicate Reply Fix:** Fixed the AFK Auto-Responder sending the same auto-reply twice (modern `CFriendMessages.SendMessage` is used first, falling back to legacy `CMsgClientFriendMsg` only if the modern RPC fails).
-
-### ⚖️ 3. Steam Trade Consolidate & Inventory Reliability
-- **Exact `(classid, instanceid)` Matching:** Fixed `parse_inventory_json` matching only `classid`, preventing non-tradable item variants from being flagged as tradable and causing `(11)` errors.
-- **Expanded Inventory Fetch (`count=500`) & Clean Session Handshake:** Increased inventory fetch size from 75 to 500 items per context, disabled `reqwest` internal `cookie_store` conflicts in favor of clean single-header `Cookie` & `sessionid` negotiation, trimmed `#` fragments from Trade URLs, and removed sent assets from cache and selection automatically.
-- **Clear `(15)` / `(11)` Steam Diagnostics:** Surfaces actionable hints when Steam returns `AccessDenied (15)` (friendship/Trade URL token/pending limit) or `InvalidState (11)` (trade-lock/already offered item).
+Welcome to **SupBooster v1.5.0**, a **Major Update** featuring deep **system & UI architecture upgrades**: a genuine **GPU HyperGlass (D3D11 + DirectComposition + HLSL)** compositor directly behind a transparent UI, new **Dashboard Account Statistics**, full **Inventory Synchronization**, **AutoSell**, **Config Import / Export**, **Logs & Accounts CSV/TXT Export**, **Prevent Sleep** during boosting, and complete **EN / TR / RU** localization across all screens.
 
 ---
 
-# 🇹🇷 Türkçe Sürüm Notları (v1.4.0)
+### 🎨 1. UI & System Architecture: Real HyperGlass Engine
+- **True GPU HyperGlass (`D3D11` + `DirectComposition` + `glass.hlsl`):** Replaced the old `LiquidGlass` and `Blur` modes with a real DirectComposition + D3D11 optical glass engine (`SupBoostGlass` host synchronized 1:1 with `SupBooster` while excluding the UI from screen capture so menus are never smeared).
+- **Real Edge Refraction & Sliding Sidebar Lens:** Curved Snell refraction, RGB chromatic dispersion, specular rim highlights, and a GPU sliding glass lens pill (`set_lens`) under the active sidebar item.
+- **HyperGlass Optical Controls:** Clean `0–100` sliders for **Frost**, **Tint**, **Refraction**, **Saturation**, and **Surface Wash**, plus **Reset to defaults** and **Freeze glass when unfocused** (`hg_freeze_behind`).
+- **Full EN / TR / RU Localization & Tray/Window Fixes:** Fixed `Open SupBooster` tray restore, minimized startup visibility, removed negative `$-0.00` balance formatting glitches, updated language label to `EN English`, and translated all remaining UI strings into English, Turkish, and Russian.
 
-- **Arkadaki Pencereleri Canlı Blurlayan Liquid Glass & Blur Motoru:** Sadece masaüstü duvar kağıdını değil, uygulamanın arkasındaki aktif pencereleri canlı olarak yakalayıp blurlayan yeni kompozitör (`PrintWindow` + güvenli tek monitör desteği) eklendi; çoklu monitör geçiş çökmesi ve kaydırma titremesi giderildi.
-- **Yeni `Blur` Modu, Detaylı 0.0–10.0 Slider & 4 Kenarda Eşit Bükülme:** `Transparent` modu `Blur` olarak adlandırıldı ve varsayılan `6.0` seviyesinde yumuşak artışlı `0.0–10.0` bulanıklık kaydırıcısı eklendi. Pencerenin tüm 4 kenarında (üst, alt, sol, sağ) eşit 26px optik cam bükülmesi, temayla uyumlu üst/alt çubuk, genişletilmiş çerçeve boşlukları ve 8 yönlü kenar/köşe boyutlandırma (Aero Snap dahil) eklendi.
-- **Oyunda (Turuncu) İkonu, Waiting Modu & AFK Çift Mesaj Düzeltmesi:** Hesapta oyun açıkken kasma otomatik duraklatılarak turuncu ikonla gösterilir; Steam sunucularına bağlanılamadığında hata yerine `Waiting / Reconnecting` bekleme moduna geçilir ve AFK otomatik yanıtlayıcının aynı mesajı 2 kez göndermesi düzeltildi.
-- **Steam Takas & Envanter Güvenilirliği:** Envanter ayrıştırmada `(classid, instanceid)` eşleştirmesi düzeltildi (takas kapalı öğelerin yanlışlıkla seçilmesi engellendi), envanter çekme limiti `500`'e çıkarıldı, çerez/`sessionid` çakışması giderildi, gönderilen öğeler önbellekten temizlendi ve `(15)` / `(11)` hataları için açıklayıcı bilgiler eklendi.
+### 📊 2. Dashboard Account Statistics & Claim Free Games
+- **Account Statistics Card:** Added live cross-account metrics directly on the Dashboard: **Total Boost Hours**, **Total Items Sold**, **Gross Earned**, **Net Earned**, and **Top Boosted Game**.
+- **Automated Free Games (+1 & Temporary 100%-Off):** Dashboard **Claim Free Games** and background auto-claimer now scan and claim both permanent `+1` Steam licenses and temporary `100%`-off promotions.
+
+### 🎒 3. Inventory Synchronization, AutoSell & Flexible Auto-Send
+- **Inventory Synchronization:** Full multi-page Steam inventory pagination (`more_items` / `last_assetid` up to 7,500+ items), game filtering, live market valuations, and instant refresh/sync.
+- **AutoSell & Price History:** Added **Auto-Sell** with configurable USD price threshold (`auto_sell_enabled`, `auto_sell_threshold`) and historical item price tracking (`price_history_enabled`).
+- **Separate Trade Auto-Send Modes:** Trade consolidator now offers separate checkboxes to automatically send **Trading Cards Only** (`auto_send_cards_to_main`) or **All New Inventory Items** (`auto_send_all_items_to_main`).
+
+### 🖥️ 4. System Features: Prevent Sleep, Import / Export, Logs & Accounts
+- **Prevent Sleep (`Uyku Engelleme`) & Process Priority:** Keep Windows awake (`prevent_sleep`) while boosting is active and configure process priority (`Normal`, `Below Normal`, `Idle`), plus Compact Mode, Always On Top, and RAM working-set optimization.
+- **Config Backup, Import / Export & Data Exports:** One-click Config Backup (`.bak`), **Import / Export** (`steambooster_backup.json`), **Restore Backup**, **Export Accounts CSV**, **Export Card Drops CSV**, and **Export Logs CSV / TXT** alongside Account Health status badges (`Healthy` / `Warning` / `Critical`) in Accounts.
 
 ---
 
-# 🇷🇺 Примечания к выпуску (v1.4.0)
+# 🇹🇷 Türkçe Sürüm Notları (v1.5.0 — Major Update)
 
-- **Живое размытие окон за приложением (Liquid Glass & Blur):** Новый композитор (`PrintWindow` с безопасным fallback) размывает реальные окна позади SupBooster вместо одних обоев рабочего стола, устраняя вылеты при переносе между мониторами и мерцание при прокрутке.
-- **Режим `Blur`, плавный ползунок 0.0–10.0 и симметричное преломление:** Режим `Transparent` переименован в `Blur` (по умолчанию `6.0`), добавлено симметричное 26px преломление стекла по всем 4 сторонам окна, единый стиль верхней/нижней панели, расширенные отступы рамок и изменение размера окна за все 4 края и угла (`WM_NCHITTEST`).
-- **Оранжевый индикатор «В игре», режим Waiting и фикс двойного ответа AFK:** Мгновенная проверка `CMsgClientPlayingSessionState` ставит буст на паузу (оранжевый значок), временные сбои подключения переводятся в ожидание с повтором, а автоответчик AFK больше не дублирует сообщения.
-- **Надёжность обменов Steam:** Исправлено сопоставление `(classid, instanceid)` в инвентаре, увеличен лимит загрузки до `500`, устранены конфликты `Cookie`/`sessionid`, очищаются отправленные предметы из кэша и добавлены подсказки для ошибок Steam `(15)` и `(11)`.
+**SupBooster v1.5.0**, kapsamlı **sistem ve arayüz (UI) değişiklikleri** içeren büyük bir güncellemedir:
+
+- **Gerçek GPU HyperGlass (D3D11 + DirectComposition + `glass.hlsl`):** Eski `LiquidGlass` ve `Blur` temaları kaldırılıp yerine doğrudan GPU üzerinde kenar kırılması, renk dispersiyonu, yüzey örtüsü ve kayan kenar çubuğu lensi sunan gerçek **HyperGlass** motoru eklendi. Pencere kendi menüsünü yakalamadan tam arkasındaki masaüstünü kırar. Ayarlardaki fazladan `%` etiketleri kaldırılıp tüm metinler EN/TR/RU olarak hizalandı.
+- **Dashboard Hesap İstatistikleri & Ücretsiz Oyunlar:** Dashboard'a **Hesap İstatistikleri** kartı (Toplam Boost Saati, Toplam Satılan Eşya, Brüt/Net Kazanç, En Çok Boostlenen Oyun) ve kalıcı `+1` / geçici `%100` ücretsiz oyun alma desteği eklendi. `-0.00` bakiye görünüm hatası düzeltildi.
+- **Envanter Senkronizasyonu, AutoSell & Takas Seçenekleri:** Çok sayfalı tam envanter senkronizasyonu (`7.500+` öğe), eşik fiyatlı **AutoSell (Otomatik Satış)** + fiyat geçmişi kaydı, ve Takas bölümünde **Sadece Kartlar** / **Tüm Yeni Envanter Öğeleri** için ayrı otomatik gönderim seçenekleri eklendi.
+- **Import / Export, Logs, Accounts & Uyku Engelleme:** Ayarlar için **Yedekle / İçe Aktar (Import) / Dışa Aktar (Export) / Geri Yükle**, **Hesaplar (Accounts) CSV**, **Kart Düşüşleri CSV**, **Loglar (Logs) CSV & TXT** dışa aktarma, Hesap Sağlık durumu göstergesi, **Boost sırasında Uyku Engelleme**, İşlem Önceliği, Sistem Tepsisi (Tray) açılma ve başlangıçta küçültme düzeltmeleri eklendi.
+
+---
+
+# 🇷🇺 Примечания к выпуску (v1.5.0 — Major Update)
+
+**SupBooster v1.5.0** — крупное системное обновление с переработанным интерфейсом и новыми функциями:
+
+- **Настоящий GPU HyperGlass (D3D11 + DirectComposition + `glass.hlsl`):** Преломление краёв, хроматическая дисперсия, скользящая стеклянная линза на боковой панели, чистые ползунки (без лишних `%`) и заморозка фона без фокуса. Собственное меню окна полностью исключено из захвата экрана.
+- **Статистика аккаунтов на Dashboard и бесплатные игры:** Карточка статистики (часы буста, проданные предметы, валовый/чистый доход, топ-игра), исправление `$-0.00` и автоматический сбор игр `+1` / временных `100%` раздач.
+- **Синхронизация инвентаря, AutoSell и автоотправка обменов:** Полная пагинация инвентаря, **AutoSell** по порогу цены и история цен, раздельные опции автоотправки (только карточки или все новые предметы).
+- **Import / Export, Logs, Accounts и запрет сна:** Резервное копирование, импорт и экспорт настроек, экспорт аккаунтов (CSV), дропов карт (CSV) и логов (CSV/TXT), индикаторы состояния аккаунтов, **Запрет сна во время буста**, приоритет процесса и полная локализация EN / TR / RU.

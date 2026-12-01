@@ -5,11 +5,20 @@ use eframe::egui::{self, Color32, FontId, RichText, Rounding, ScrollArea, Ui};
 use crate::data::{Account, CustomThemeColors, InventoryItem, ThemeMode};
 use crate::i18n::Strings;
 use crate::inventory::{
-    execute_consolidate_trade, fetch_detailed_inventory, get_cached_detailed_inventory,
-    ConsolidateTradeResult, TradeOfferStatus,
+    execute_consolidate_trade, fetch_account_trade_url, fetch_detailed_inventory,
+    get_cached_detailed_inventory, invalidate_inventory_cache, ConsolidateTradeResult,
+    TradeOfferStatus,
 };
 use crate::ui::components::{muted_text, prism_filter_pill, prism_primary_button, prism_progress_bar};
 use crate::ui::theme::ThemeEngine;
+
+fn clean_usd(val: f64) -> f64 {
+    if !val.is_finite() || val < 0.005 {
+        0.0
+    } else {
+        val
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubTab {
@@ -27,6 +36,10 @@ pub struct TradeBalanceView {
     known_trade_assets: HashSet<String>,
     is_sending: Arc<AtomicBool>,
     is_refreshing: Arc<AtomicBool>,
+    is_fetching_trade_url: Arc<AtomicBool>,
+    fetched_trade_url: Arc<Mutex<Option<Result<String, String>>>>,
+    auto_fetched_for_sid: Option<u64>,
+    trade_url_status: Option<(bool, String)>,
     trade_results: Arc<Mutex<Vec<ConsolidateTradeResult>>>,
     sent_asset_ids: Arc<Mutex<Vec<String>>>,
     export_status_msg: Option<String>,
@@ -44,6 +57,10 @@ impl TradeBalanceView {
             known_trade_assets: HashSet::new(),
             is_sending: Arc::new(AtomicBool::new(false)),
             is_refreshing: Arc::new(AtomicBool::new(false)),
+            is_fetching_trade_url: Arc::new(AtomicBool::new(false)),
+            fetched_trade_url: Arc::new(Mutex::new(None)),
+            auto_fetched_for_sid: None,
+            trade_url_status: None,
             trade_results: Arc::new(Mutex::new(Vec::new())),
             sent_asset_ids: Arc::new(Mutex::new(Vec::new())),
             export_status_msg: None,
@@ -144,13 +161,56 @@ impl TradeBalanceView {
         accent: Color32,
         muted: Color32,
     ) {
-        let (target_user, target_sid) = {
+        let (target_user, target_sid, target_token, target_proxy) = {
             let a = accounts[self.target_account_idx].lock().unwrap();
-            (a.username.clone(), a.steam_id)
+            (a.username.clone(), a.steam_id, a.refresh_token.clone(), a.proxy.clone())
         };
 
         if self.custom_trade_url.is_empty() && !settings.auto_send_main_trade_url.trim().is_empty() {
             self.custom_trade_url = settings.auto_send_main_trade_url.trim().to_string();
+        }
+
+        // Apply background Trade URL fetch result if available
+        if let Ok(mut res_lock) = self.fetched_trade_url.lock() {
+            if let Some(res) = res_lock.take() {
+                match res {
+                    Ok(url) => {
+                        self.custom_trade_url = url.clone();
+                        settings.auto_send_main_trade_url = url;
+                        self.trade_url_status = Some((
+                            true,
+                            strings.pick("Auto-fetched Trade URL", "Trade URL otomatik alındı", "Trade URL получен").to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.trade_url_status = Some((false, e));
+                    }
+                }
+            }
+        }
+
+        // Auto-fetch Trade URL once when target account has a token and field is empty
+        if self.custom_trade_url.trim().is_empty()
+            && target_sid != 0
+            && self.auto_fetched_for_sid != Some(target_sid)
+            && !self.is_fetching_trade_url.load(Ordering::SeqCst)
+        {
+            if let Some(tok) = target_token.clone().filter(|t| !t.trim().is_empty()) {
+                self.auto_fetched_for_sid = Some(target_sid);
+                self.is_fetching_trade_url.store(true, Ordering::SeqCst);
+                let flag = self.is_fetching_trade_url.clone();
+                let out_arc = self.fetched_trade_url.clone();
+                let prx = target_proxy.clone();
+                let ctx = ui.ctx().clone();
+                crate::steam::get_runtime().spawn(async move {
+                    let res = fetch_account_trade_url(tok, prx).await;
+                    if let Ok(mut l) = out_arc.lock() {
+                        *l = Some(res);
+                    }
+                    flag.store(false, Ordering::SeqCst);
+                    ctx.request_repaint();
+                });
+            }
         }
 
         // Remove any assets that were already sent in completed background trades
@@ -164,7 +224,7 @@ impl TradeBalanceView {
         }
 
         // Keep auto-send target synced with selected main account & trade URL
-        if settings.auto_send_drops_to_main {
+        if settings.auto_send_drops_to_main || settings.auto_send_all_items_to_main {
             settings.auto_send_main_steam_id = target_sid;
             settings.auto_send_main_trade_url = self.custom_trade_url.trim().to_string();
         }
@@ -183,34 +243,98 @@ impl TradeBalanceView {
                     });
 
                 ui.add_space(10.0);
-                ui.label(RichText::new(strings.pick("Trade URL (Optional):", "Takas URL (İsteğe bağlı):", "Trade URL:")).font(FontId::proportional(11.5)).color(muted));
+                ui.label(RichText::new(strings.pick("Trade URL:", "Takas URL:", "Trade URL:")).font(FontId::proportional(11.5)).color(muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.custom_trade_url)
                         .hint_text("https://steamcommunity.com/tradeoffer/new/?partner=...&token=...")
-                        .desired_width(280.0),
+                        .desired_width(240.0),
                 );
+                let fetching_url = self.is_fetching_trade_url.load(Ordering::SeqCst);
+                if fetching_url {
+                    ui.spinner();
+                } else if ui
+                    .button(strings.pick("🔗 Auto-Fetch", "🔗 Otomatik Çek", "🔗 Получить"))
+                    .on_hover_text(strings.pick(
+                        "Fetch Trade URL automatically from target account's Steam session",
+                        "Hedef hesabın Steam oturumundan Trade URL'yi otomatik çek",
+                        "Получить Trade URL из сессии целевого аккаунта",
+                    ))
+                    .clicked()
+                {
+                    if let Some(tok) = target_token.clone().filter(|t| !t.trim().is_empty()) {
+                        self.is_fetching_trade_url.store(true, Ordering::SeqCst);
+                        let flag = self.is_fetching_trade_url.clone();
+                        let out_arc = self.fetched_trade_url.clone();
+                        let prx = target_proxy.clone();
+                        let ctx = ui.ctx().clone();
+                        crate::steam::get_runtime().spawn(async move {
+                            let res = fetch_account_trade_url(tok, prx).await;
+                            if let Ok(mut l) = out_arc.lock() {
+                                *l = Some(res);
+                            }
+                            flag.store(false, Ordering::SeqCst);
+                            ctx.request_repaint();
+                        });
+                    } else {
+                        self.trade_url_status = Some((
+                            false,
+                            strings.pick(
+                                "Target account has no QR/Steam token — paste Trade URL manually.",
+                                "Hedef hesapta QR/oturum tokenı yok — Trade URL'yi elle yapıştırın.",
+                                "Нет токена на целевом аккаунте — вставьте Trade URL вручную.",
+                            ).to_string(),
+                        ));
+                    }
+                }
             });
+            if let Some((ok, ref msg)) = self.trade_url_status {
+                let col = if ok { Color32::from_rgb(80, 225, 130) } else { Color32::from_rgb(255, 175, 65) };
+                ui.label(RichText::new(msg).font(FontId::proportional(10.5)).color(col));
+            }
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(
                     &mut self.cards_only_filter,
                     RichText::new(strings.pick("Trading Cards Only", "Yalnızca Koleksiyon Kartları", "Только карточки")).font(FontId::proportional(11.5)),
                 );
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 if ui
                     .checkbox(
                         &mut settings.auto_send_drops_to_main,
                         RichText::new(strings.pick(
-                            "Auto-send newly dropped cards to Target Main Account",
-                            "Düşen kartları otomatik olarak Ana Hesaba gönder",
-                            "Авто-отправка выпавших карт на основной аккаунт",
+                            "Auto-send cards only",
+                            "Sadece yeni kartları otomatik gönder",
+                            "Авто-отправка только карт",
                         ))
                         .font(FontId::proportional(11.5)),
                     )
                     .changed()
                 {
+                    if settings.auto_send_drops_to_main {
+                        settings.auto_send_all_items_to_main = false;
+                    }
+                    settings.auto_send_main_steam_id = target_sid;
+                    settings.auto_send_main_trade_url = self.custom_trade_url.trim().to_string();
+                }
+
+                ui.add_space(10.0);
+                if ui
+                    .checkbox(
+                        &mut settings.auto_send_all_items_to_main,
+                        RichText::new(strings.pick(
+                            "Auto-send all new items",
+                            "Envantere yeni gelen tüm öğeleri otomatik gönder",
+                            "Авто-отправка всех новых предметов",
+                        ))
+                        .font(FontId::proportional(11.5)),
+                    )
+                    .changed()
+                {
+                    if settings.auto_send_all_items_to_main {
+                        settings.auto_send_drops_to_main = false;
+                    }
                     settings.auto_send_main_steam_id = target_sid;
                     settings.auto_send_main_trade_url = self.custom_trade_url.trim().to_string();
                 }
@@ -250,7 +374,7 @@ impl TradeBalanceView {
         ui.add_space(8.0);
 
         // Collect tradable items from selected source accounts & auto-select newly seen assets
-        let mut all_batches: Vec<(String, Option<String>, Option<String>, Vec<InventoryItem>)> = Vec::new();
+        let mut all_batches: Vec<(String, Option<String>, Option<String>, Option<String>, Vec<InventoryItem>)> = Vec::new();
         let mut all_visible_asset_ids: Vec<String> = Vec::new();
 
         for (idx, arc) in accounts.iter().enumerate() {
@@ -273,7 +397,7 @@ impl TradeBalanceView {
                         self.selected_trade_assets.insert(it.asset_id.clone());
                     }
                 }
-                all_batches.push((a.username.clone(), a.refresh_token.clone(), a.proxy.clone(), items));
+                all_batches.push((a.username.clone(), a.refresh_token.clone(), a.proxy.clone(), a.identity_secret.clone(), items));
             }
         }
 
@@ -343,21 +467,26 @@ impl TradeBalanceView {
                         };
                         let batches: Vec<_> = all_batches
                             .iter()
-                            .map(|(u, tok, prx, items)| {
+                            .map(|(u, tok, prx, id_sec, items)| {
                                 let chosen: Vec<InventoryItem> = items
                                     .iter()
                                     .filter(|it| self.selected_trade_assets.contains(&it.asset_id))
                                     .cloned()
                                     .collect();
-                                (u.clone(), tok.clone(), prx.clone(), chosen)
+                                (u.clone(), tok.clone(), prx.clone(), id_sec.clone(), chosen)
                             })
-                            .filter(|b| !b.3.is_empty())
+                            .filter(|b| !b.4.is_empty())
                             .collect();
                         let ctx = ui.ctx().clone();
+                        // Collect steam_ids before spawning (accounts is borrowed, not 'static)
+                        let cache_invalidate_sids: Vec<u64> = accounts
+                            .iter()
+                            .filter_map(|arc| arc.lock().ok().and_then(|a| if a.steam_id != 0 { Some(a.steam_id) } else { None }))
+                            .collect();
                         crate::steam::get_runtime().spawn(async move {
                             let mut out = Vec::new();
                             let mut sent_ids = Vec::new();
-                            for (src_user, tok, proxy, items) in batches {
+                            for (src_user, tok, proxy, id_sec, items) in batches {
                                 let batch_ids: Vec<String> = items.iter().map(|it| it.asset_id.clone()).collect();
                                 let res = execute_consolidate_trade(
                                     src_user,
@@ -367,6 +496,7 @@ impl TradeBalanceView {
                                     items,
                                     tok,
                                     proxy,
+                                    id_sec,
                                 )
                                 .await;
                                 if !matches!(res.status, TradeOfferStatus::Error) {
@@ -378,6 +508,10 @@ impl TradeBalanceView {
                                 if let Ok(mut s_lock) = sent_arc.lock() {
                                     s_lock.extend(sent_ids);
                                 }
+                            }
+                            // Invalidate inventory caches for all source accounts so UI refreshes immediately
+                            for sid in cache_invalidate_sids {
+                                invalidate_inventory_cache(sid);
                             }
                             if let Ok(mut lock) = results_arc.lock() {
                                 *lock = out;
@@ -455,7 +589,7 @@ impl TradeBalanceView {
         }
 
         ScrollArea::vertical().id_salt("consolidate_preview_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            for (src_user, _, _, items) in &all_batches {
+            for (src_user, _, _, _, items) in &all_batches {
                 if items.is_empty() {
                     continue;
                 }
@@ -491,7 +625,7 @@ impl TradeBalanceView {
                             }
                             ui.label(RichText::new(&it.name).font(FontId::proportional(12.0)));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let p = it.market_price.unwrap_or(0.05);
+                                let p = clean_usd(it.market_price.unwrap_or(0.05));
                                 ui.label(RichText::new(format!("${:.2}", p)).font(FontId::proportional(11.5)).color(Color32::from_rgb(80, 225, 130)));
                                 ui.label(RichText::new(&it.game_name).font(FontId::proportional(11.0)).color(muted));
                             });
@@ -542,6 +676,10 @@ impl TradeBalanceView {
                 }
             }
         }
+
+        total_inv_value = clean_usd(total_inv_value);
+        total_net = clean_usd(total_net);
+        total_gross = clean_usd(total_gross);
 
         // Top 4 balance summary cards
         ui.columns(4, |cols| {
@@ -611,11 +749,11 @@ impl TradeBalanceView {
                     for arc in accounts.iter() {
                         if let Ok(a) = arc.lock() {
                             let inv = if a.steam_id != 0 { get_cached_detailed_inventory(a.steam_id) } else { Vec::new() };
-                            let iv: f64 = inv.iter().filter(|i| i.marketable).map(|i| i.market_price.unwrap_or(0.05)).sum();
+                            let iv: f64 = clean_usd(inv.iter().filter(|i| i.marketable).map(|i| i.market_price.unwrap_or(0.05)).sum());
                             let ic = inv.iter().filter(|i| i.app_id == 753).count();
                             csv.push_str(&format!(
                                 "{},{:.2},{},{},{},{:.2},{:.2},{:.2}\n",
-                                a.username, iv, ic, a.total_cards_earned, a.total_items_sold, a.total_gross_earned, a.total_net_earned, a.hours_boosted
+                                a.username, iv, ic, a.total_cards_earned, a.total_items_sold, clean_usd(a.total_gross_earned), clean_usd(a.total_net_earned), a.hours_boosted
                             ));
                         }
                     }
@@ -651,8 +789,9 @@ impl TradeBalanceView {
             for arc in accounts.iter() {
                 let a = arc.lock().unwrap().clone();
                 let inv = if a.steam_id != 0 { get_cached_detailed_inventory(a.steam_id) } else { Vec::new() };
-                let acc_inv_val: f64 = inv.iter().filter(|i| i.marketable).map(|i| i.market_price.unwrap_or(0.05)).sum();
+                let acc_inv_val: f64 = clean_usd(inv.iter().filter(|i| i.marketable).map(|i| i.market_price.unwrap_or(0.05)).sum());
                 let acc_inv_cards = inv.iter().filter(|i| i.app_id == 753).count();
+                let acc_sold_net = clean_usd(a.total_net_earned);
 
                 ThemeEngine::card_frame(theme_mode, colors).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -668,7 +807,7 @@ impl TradeBalanceView {
                         ui.add_space(16.0);
                         ui.label(RichText::new(format!("Inv: ${:.2} ({} cards)", acc_inv_val, acc_inv_cards)).font(FontId::proportional(12.5)).color(Color32::from_rgb(80, 225, 130)).strong());
                         ui.add_space(12.0);
-                        ui.label(RichText::new(format!("Sold: ${:.2} ({})", a.total_net_earned, a.total_items_sold)).font(FontId::proportional(11.5)).color(muted));
+                        ui.label(RichText::new(format!("Sold: ${:.2} ({})", acc_sold_net, a.total_items_sold)).font(FontId::proportional(11.5)).color(muted));
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new(format!("{:.1}h", a.hours_boosted)).font(FontId::proportional(13.0)).strong());

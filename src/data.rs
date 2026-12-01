@@ -74,15 +74,29 @@ pub const POPULAR_GAMES: &[(&str, u32)] = &[
     ("Baldur's Gate 3", 1086940),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum ThemeMode {
     #[default]
     Dark,
     Light,
     System,
-    #[serde(alias = "Transparent")]
-    Blur,
-    LiquidGlass,
+    HyperGlass,
+}
+
+impl<'de> Deserialize<'de> for ThemeMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(match s.as_str() {
+            "Light" => ThemeMode::Light,
+            "System" => ThemeMode::System,
+            "HyperGlass" | "LiquidGlass" => ThemeMode::HyperGlass,
+            // Gracefully migrate removed Blur / Transparent setting to Dark
+            "Blur" | "Transparent" | "Dark" | _ => ThemeMode::Dark,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -105,8 +119,26 @@ impl SellStrategy {
     }
 }
 
+/// HyperGlass defaults: [frost, tint, refraction, saturation, surface] matching rustyfiles LookParams::DEFAULT + surface 50.
+pub const HG_DEFAULT: [u8; 5] = [52, 50, 67, 62, 50];
+
 fn default_blur_level() -> f32 {
     6.0
+}
+fn default_hg_frost() -> u8 {
+    HG_DEFAULT[0]
+}
+fn default_hg_tint() -> u8 {
+    HG_DEFAULT[1]
+}
+fn default_hg_refraction() -> u8 {
+    HG_DEFAULT[2]
+}
+fn default_hg_saturation() -> u8 {
+    HG_DEFAULT[3]
+}
+fn default_hg_surface() -> u8 {
+    HG_DEFAULT[4]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,9 +146,22 @@ pub struct CustomThemeColors {
     pub surface: [u8; 3],  // Window general / surface tint
     pub text: [u8; 3],     // Text color
     pub accent: [u8; 3],   // Accent color
-    pub glass_alpha: u8,   // 0-255
+    #[serde(default)]
+    pub glass_alpha: u8,   // Legacy saved field kept for config compatibility
     #[serde(default = "default_blur_level")]
-    pub blur_level: f32,   // 0.0 (clear transparent, no blur) .. 10.0 (maximum heavy blur)
+    pub blur_level: f32,   // Legacy saved field kept for config compatibility
+    #[serde(default = "default_hg_frost")]
+    pub hg_frost: u8,
+    #[serde(default = "default_hg_tint")]
+    pub hg_tint: u8,
+    #[serde(default = "default_hg_refraction")]
+    pub hg_refraction: u8,
+    #[serde(default = "default_hg_saturation")]
+    pub hg_saturation: u8,
+    #[serde(default = "default_hg_surface")]
+    pub hg_surface: u8,
+    #[serde(default)]
+    pub hg_freeze_behind: bool,
 }
 
 impl Default for CustomThemeColors {
@@ -127,11 +172,26 @@ impl Default for CustomThemeColors {
             accent: [26, 159, 255],
             glass_alpha: 180,
             blur_level: 6.0,
+            hg_frost: HG_DEFAULT[0],
+            hg_tint: HG_DEFAULT[1],
+            hg_refraction: HG_DEFAULT[2],
+            hg_saturation: HG_DEFAULT[3],
+            hg_surface: HG_DEFAULT[4],
+            hg_freeze_behind: false,
         }
     }
 }
 
 impl CustomThemeColors {
+    pub fn reset_hyperglass(&mut self) {
+        self.hg_frost = HG_DEFAULT[0];
+        self.hg_tint = HG_DEFAULT[1];
+        self.hg_refraction = HG_DEFAULT[2];
+        self.hg_saturation = HG_DEFAULT[3];
+        self.hg_surface = HG_DEFAULT[4];
+        self.hg_freeze_behind = false;
+    }
+
     pub fn light_default() -> Self {
         Self {
             surface: [245, 247, 250],
@@ -139,6 +199,12 @@ impl CustomThemeColors {
             accent: [26, 140, 240],
             glass_alpha: 200,
             blur_level: 6.0,
+            hg_frost: HG_DEFAULT[0],
+            hg_tint: HG_DEFAULT[1],
+            hg_refraction: HG_DEFAULT[2],
+            hg_saturation: HG_DEFAULT[3],
+            hg_surface: HG_DEFAULT[4],
+            hg_freeze_behind: false,
         }
     }
 
@@ -171,6 +237,39 @@ pub struct InventoryItem {
     pub tradable: bool,
     pub market_price: Option<f64>,
     pub user_receives: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PriceHistoryEntry {
+    pub timestamp: String,
+    pub price: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PriceHistory {
+    pub entries: Vec<PriceHistoryEntry>,
+    #[serde(default)]
+    pub max_entries: usize,
+}
+
+impl PriceHistory {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries: 100,
+        }
+    }
+
+    pub fn add(&mut self, timestamp: String, price: f64) {
+        self.entries.push(PriceHistoryEntry { timestamp, price });
+        if self.entries.len() > self.max_entries {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn get_entries(&self) -> &[PriceHistoryEntry] {
+        &self.entries
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -209,6 +308,8 @@ pub struct GameEntry {
     pub name: String,
     #[serde(default)]
     pub target_hours: Option<f64>,
+    #[serde(default)]
+    pub boosted_hours: f64,
 }
 
 impl GameEntry {
@@ -217,6 +318,7 @@ impl GameEntry {
             app_id,
             name: name.into(),
             target_hours: None,
+            boosted_hours: 0.0,
         }
     }
 }
@@ -292,6 +394,15 @@ pub struct Account {
     pub total_net_earned: f64,
     #[serde(default)]
     pub total_items_sold: u64,
+    // --- Hesap Sağlık Denetleyici (v1.4.4) ---
+    #[serde(default)]
+    pub vac_banned: bool,
+    #[serde(default)]
+    pub trade_banned: bool,
+    #[serde(default)]
+    pub limited_account: bool,
+    #[serde(default)]
+    pub health_last_checked: Option<String>,
 }
 
 impl Account {
@@ -318,6 +429,10 @@ impl Account {
             total_gross_earned: 0.0,
             total_net_earned: 0.0,
             total_items_sold: 0,
+            vac_banned: false,
+            trade_banned: false,
+            limited_account: false,
+            health_last_checked: None,
         }
     }
 }
@@ -407,13 +522,61 @@ pub struct AppSettings {
     #[serde(default)]
     pub auto_send_drops_to_main: bool,
     #[serde(default)]
+    pub auto_send_all_items_to_main: bool,
+    #[serde(default)]
     pub auto_send_main_steam_id: u64,
     #[serde(default)]
     pub auto_send_main_trade_url: String,
+    #[serde(default = "default_true")]
+    pub auto_ram_cleanup: bool,
+
+    // --- Yeni Özellikler (v1.4.3) ---
+    #[serde(default)]
+    pub compact_mode: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default)]
+    pub export_logs_on_exit: bool,
+    #[serde(default)]
+    pub keyboard_shortcuts_enabled: bool,
+
+    // --- Sistem Özellikleri (v1.4.3) ---
+    #[serde(default = "default_process_priority")]
+    pub process_priority: String,
+    #[serde(default)]
+    pub prevent_sleep: bool,
+    #[serde(default)]
+    pub discord_webhook_url: String,
+    #[serde(default = "default_true")]
+    pub discord_notify_cards: bool,
+    #[serde(default = "default_true")]
+    pub discord_notify_errors: bool,
+    #[serde(default = "default_true")]
+    pub discord_notify_status: bool,
+
+    // --- Yeni Sistem Özellikleri (v1.4.4) ---
+    #[serde(default = "default_true")]
+    pub disk_monitor_enabled: bool,
+    #[serde(default)]
+    pub price_history_enabled: bool,
+    #[serde(default)]
+    pub auto_sell_enabled: bool,
+    #[serde(default = "default_auto_sell_threshold")]
+    pub auto_sell_threshold: f64,
+    #[serde(default = "default_true")]
+    pub account_health_check_enabled: bool,
 }
 
 fn default_github_repo() -> String {
     "supreaxd/SteamHourBooster".to_string()
+}
+
+fn default_process_priority() -> String {
+    "Normal".to_string()
+}
+
+fn default_auto_sell_threshold() -> f64 {
+    0.05
 }
 
 fn default_web_app_port() -> u16 {
@@ -499,8 +662,25 @@ impl Default for AppSettings {
             sell_custom_offset: -0.02,
             telegram_language: Language::English,
             auto_send_drops_to_main: false,
+            auto_send_all_items_to_main: false,
             auto_send_main_steam_id: 0,
             auto_send_main_trade_url: String::new(),
+            auto_ram_cleanup: true,
+            compact_mode: false,
+            always_on_top: false,
+            export_logs_on_exit: false,
+            keyboard_shortcuts_enabled: true,
+            process_priority: default_process_priority(),
+            prevent_sleep: false,
+            discord_webhook_url: String::new(),
+            discord_notify_cards: true,
+            discord_notify_errors: true,
+            discord_notify_status: true,
+            disk_monitor_enabled: true,
+            price_history_enabled: true,
+            auto_sell_enabled: false,
+            auto_sell_threshold: default_auto_sell_threshold(),
+            account_health_check_enabled: true,
         }
     }
 }
@@ -558,6 +738,13 @@ impl AppConfig {
     pub fn save(&self) {
         update_global_settings(&self.settings);
         let path = Self::config_path();
+
+        // Mevcut config'in yedeğini al (.bak)
+        if path.exists() {
+            let bak_path = path.with_extension("bak");
+            let _ = std::fs::copy(&path, &bak_path);
+        }
+
         let mut to_save = AppConfig {
             accounts: self.accounts.clone(),
             settings: self.settings.clone(),
@@ -585,4 +772,76 @@ impl AppConfig {
             let _ = std::fs::write(path, json);
         }
     }
+
+    /// Yapılandırmayı dışarı aktar (şifresiz ham JSON, yedekleme için)
+    pub fn export_config(path: &std::path::Path) -> Result<(), String> {
+        let src = Self::config_path();
+        if !src.exists() {
+            return Err("Yedeklenecek yapılandırma dosyası bulunamadı.".to_string());
+        }
+        std::fs::copy(src, path)
+            .map(|_| ())
+            .map_err(|e| format!("Dışa aktarma hatası: {}", e))
+    }
+
+    /// Yapılandırmayı içeri aktar (şifreli JSON, mevcut configin üzerine yazar)
+    pub fn import_config(path: &std::path::Path) -> Result<(), String> {
+        if !path.exists() {
+            return Err("İçe aktarılacak dosya bulunamadı.".to_string());
+        }
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Dosya okunamadı: {}", e))?;
+
+        // Geçerli mi kontrol et
+        let _: AppConfig = serde_json::from_str(&content)
+            .map_err(|e| format!("Geçersiz yapılandırma dosyası: {}", e))?;
+
+        std::fs::write(Self::config_path(), content)
+            .map(|_| ())
+            .map_err(|e| format!("İçe aktarma hatası: {}", e))
+    }
+
+    /// Yedek dosyasını geri yükle (.bak)
+    pub fn restore_backup() -> Result<(), String> {
+        let path = Self::config_path();
+        let bak_path = path.with_extension("bak");
+        if !bak_path.exists() {
+            return Err("Yedek dosya (.bak) bulunamadı.".to_string());
+        }
+        std::fs::copy(&bak_path, &path)
+            .map(|_| ())
+            .map_err(|e| format!("Yedek geri yüklenemedi: {}", e))
+    }
+}
+
+/// Hesap listesini CSV olarak dışa aktar (şifre hariç)
+pub fn export_accounts_csv(path: &std::path::Path) -> Result<(), String> {
+    let config = AppConfig::load();
+    let mut csv = String::from("id,username,games,hours_boosted,steam_id,status,total_cards_earned,total_gross_earned,total_net_earned,total_items_sold\n");
+    for acc in &config.accounts {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{}\n",
+            acc.id,
+            acc.username,
+            acc.games.len(),
+            acc.hours_boosted,
+            acc.steam_id,
+            match acc.status {
+                AccountStatus::Boosting => "Boosting",
+                AccountStatus::Idle => "Idle",
+                AccountStatus::Error(_) => "Error",
+                AccountStatus::Connecting => "Connecting",
+                AccountStatus::AwaitingSteamGuard { .. } => "AwaitingGuard",
+                AccountStatus::PausedForGame { .. } => "PausedForGame",
+                AccountStatus::Reconnecting { .. } => "Reconnecting",
+            },
+            acc.total_cards_earned,
+            acc.total_gross_earned,
+            acc.total_net_earned,
+            acc.total_items_sold,
+        ));
+    }
+    std::fs::write(path, csv)
+        .map(|_| ())
+        .map_err(|e| format!("CSV dışa aktarma hatası: {}", e))
 }

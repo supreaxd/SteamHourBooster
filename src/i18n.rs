@@ -11,7 +11,7 @@ pub enum Language {
 impl Language {
     pub fn label(self) -> &'static str {
         match self {
-            Language::English => "🇬🇧 English",
+            Language::English => "EN English",
             Language::Turkish => "🇹🇷 Türkçe",
             Language::Russian => "🇷🇺 Русский",
         }
@@ -197,7 +197,7 @@ pub struct Strings {
     // SupBooster v0.4 New UI
     pub tab_active_drops: &'static str,
     pub tab_inventory: &'static str,
-    pub tab_telegram: &'static str,
+    pub tab_bot: &'static str,
     pub tab_trade_balance: &'static str,
     pub active_drops_title: &'static str,
     pub btn_add_all_drops: &'static str,
@@ -224,7 +224,7 @@ pub struct Strings {
     pub theme_light: &'static str,
     pub theme_system: &'static str,
     pub theme_transparent: &'static str,
-    pub theme_liquid_glass: &'static str,
+    pub theme_hyperglass: &'static str,
     pub label_surface_color: &'static str,
     pub label_text_color: &'static str,
     pub label_accent_color: &'static str,
@@ -431,7 +431,7 @@ pub fn get_strings(lang: Language) -> Strings {
 
             tab_active_drops: "Aktif Kartlar",
             tab_inventory: "Envanter",
-            tab_telegram: "Telegram",
+            tab_bot: "BOT",
             tab_trade_balance: "Takas & Bilanço",
             active_drops_title: "Aktif Kart Düşürme Tarayıcısı",
             btn_add_all_drops: "⚡ Tüm Aktif Kartları Ekle",
@@ -458,7 +458,7 @@ pub fn get_strings(lang: Language) -> Strings {
             theme_light: "☀️ Açık",
             theme_system: "💻 Sistem",
             theme_transparent: "🌫️ Blur",
-            theme_liquid_glass: "💎 Liquid Glass (Tam Şeffaf)",
+            theme_hyperglass: "✨ HyperGlass",
             label_surface_color: "Yüzey / Pencere Rengi:",
             label_text_color: "Metin Rengi:",
             label_accent_color: "Vurgu Rengi:",
@@ -646,7 +646,7 @@ pub fn get_strings(lang: Language) -> Strings {
 
             tab_active_drops: "Дропы карт",
             tab_inventory: "Инвентарь",
-            tab_telegram: "Telegram",
+            tab_bot: "BOT",
             tab_trade_balance: "Обмен и Баланс",
             active_drops_title: "Сканер выпадения карточек",
             btn_add_all_drops: "⚡ Добавить все игры с дропами",
@@ -673,7 +673,7 @@ pub fn get_strings(lang: Language) -> Strings {
             theme_light: "☀️ Светлая",
             theme_system: "💻 Системная",
             theme_transparent: "🌫️ Blur",
-            theme_liquid_glass: "💎 Liquid Glass (Полная)",
+            theme_hyperglass: "✨ HyperGlass",
             label_surface_color: "Цвет фона / окна:",
             label_text_color: "Цвет текста:",
             label_accent_color: "Акцентный цвет:",
@@ -861,7 +861,7 @@ pub fn get_strings(lang: Language) -> Strings {
 
             tab_active_drops: "Active Drops",
             tab_inventory: "Inventory",
-            tab_telegram: "Telegram",
+            tab_bot: "BOT",
             tab_trade_balance: "Trade & Balance",
             active_drops_title: "Active Card Drops Scanner",
             btn_add_all_drops: "⚡ Add All Active Drops",
@@ -888,7 +888,7 @@ pub fn get_strings(lang: Language) -> Strings {
             theme_light: "☀️ Light",
             theme_system: "💻 System",
             theme_transparent: "🌫️ Blur",
-            theme_liquid_glass: "💎 Liquid Glass (Full)",
+            theme_hyperglass: "✨ HyperGlass",
             label_surface_color: "Surface / Window Tint:",
             label_text_color: "Text Color:",
             label_accent_color: "Accent Color:",

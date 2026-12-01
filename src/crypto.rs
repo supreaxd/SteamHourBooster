@@ -107,3 +107,67 @@ pub fn decrypt_string(ciphertext: &str) -> String {
         ciphertext.to_string()
     }
 }
+
+const STEAM_CODE_CHARS: &[u8] = b"23456789BCDFGHJKMNPQRTVWXY";
+
+/// Steam Guard TOTP kod üretimi (shared_secret'den).
+/// Steam'in özel alfabetini kullanır: 23456789BCDFGHJKMNPQRTVWXY
+pub fn steam_guard_code(shared_secret_b64: &str) -> String {
+
+    let secret = match BASE64_STANDARD.decode(shared_secret_b64) {
+        Ok(s) => s,
+        Err(_) => return String::new(),
+    };
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 30)
+        .unwrap_or(0);
+
+    let time_bytes = timestamp.to_be_bytes();
+
+    // HMAC-SHA1
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    type HmacSha1 = Hmac<Sha1>;
+
+    let mut mac = match HmacSha1::new_from_slice(&secret) {
+        Ok(m) => m,
+        Err(_) => return String::new(),
+    };
+    mac.update(&time_bytes);
+    let result = mac.finalize();
+    let code_bytes = result.into_bytes();
+
+    // Dynamic truncation
+    let offset = (code_bytes[19] & 0x0f) as usize;
+    let mut truncated = ((code_bytes[offset] as u32 & 0x7f) << 24)
+        | ((code_bytes[offset + 1] as u32 & 0xff) << 16)
+        | ((code_bytes[offset + 2] as u32 & 0xff) << 8)
+        | (code_bytes[offset + 3] as u32 & 0xff);
+
+    truncated %= 1_000_000;
+
+    // Encode with Steam alphabet
+    let mut code = String::with_capacity(5);
+    let mut val = truncated;
+    for _ in 0..5 {
+        code.push(STEAM_CODE_CHARS[(val % 26) as usize] as char);
+        val /= 26;
+    }
+
+    code.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_steam_guard_code_format() {
+        // Test with a known shared secret (this is a test value, not real)
+        let code = steam_guard_code("MzQxNDgzMjY2MzQyNzE=");
+        assert_eq!(code.len(), 5);
+        assert!(code.chars().all(|c| STEAM_CODE_CHARS.contains(&(c as u8))));
+    }
+}

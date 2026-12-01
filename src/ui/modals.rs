@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Align2, Color32, Context, FontId, RichText, Rounding, Stroke, Vec2};
 use crate::data::{CustomThemeColors, InventoryItem, SellStrategy};
 use crate::i18n::Strings;
-use crate::inventory::{calculate_seller_receives, execute_bulk_sell, BulkSellResult};
+use crate::inventory::{calculate_seller_receives, execute_bulk_sell, invalidate_inventory_cache, BulkSellResult};
 use crate::updater::{UpdateManager, UpdateState};
 
 pub struct ModalManager {
@@ -209,6 +209,9 @@ impl ModalManager {
                                     res.total_sold, res.total_net, res.error_count
                                 ));
 
+                                // Invalidate inventory cache so UI refreshes immediately
+                                invalidate_inventory_cache(s_id);
+
                                 if let Ok(mut lock) = result_clone.lock() {
                                     *lock = Some(res);
                                 }
@@ -283,11 +286,11 @@ impl ModalManager {
                 ui.add_space(4.0);
 
                 let bullets = [
-                    "• SupBooster v1.4.0 Update — Live Behind-Window Liquid Glass & Blur Engine: Real-time compositor (PrintWindow + multi-monitor safe capture) that blurs active windows directly behind SupBooster, smooth 0.0-10.0 Blur Intensity slider (default 6.0), and renamed Blur mode.",
-                    "• 4-Side Optical Glass Refraction & Borderless Resize: Symmetric 26px UV lens refraction and 5-ring perimeter shimmer across all 4 window edges, unified themed top/status bars, expanded frame padding, and native 8-direction Windows edge/corner resizing + Aero Snap.",
-                    "• In-Game Orange Indicator, Waiting Fallback & AFK Fix: Immediate CMsgClientPlayingSessionState check pauses boosting when you are already in-game (orange indicator), enters Waiting/Reconnecting on transient Steam server drops, and eliminates duplicate AFK auto-replies.",
-                    "• Trade Consolidate & Inventory Reliability Fix: Fixed (classid, instanceid) matching so trade-locked variants are never queued, increased inventory fetch limit to 500, fixed Cookie/sessionid handshakes, cleared sent assets from cache/selection, and added Steam (15)/(11) diagnostics.",
-                    "• Core v1.3.0 Features Included: Prism UI dark/light contrast, Account Balance + Desktop CSV export, 4 Market Pricing strategies, Steam CM Ping monitor, Dedicated Logs tab, instant config save, and Telegram /lang & /addaccount.",
+                    "• SupBooster v1.4.1 Update — Trade Automation, Target Hours, Free Games & RAM Optimizer: Added optional HMAC-SHA1 Mobile Confirmations (identity_secret) for Consolidate trades & Bulk Market sells, plus automatic target Trade URL fetching from Steam privacy settings.",
+                    "• Full Inventory Pagination & Game Hour Targets: Paginates through full Steam inventories (up to 7,500+ items via more_items/last_assetid), tracks per-game boosted_hours against configurable Target Hours (auto-stops when reached), and activates the Settings Schedule Window.",
+                    "• One-Click Claim Free Games: Added Dashboard 'Claim Free Games' scanner for 100%-off Steam Store promotions plus background auto-claim scheduling across all connected accounts.",
+                    "• Background RAM & Performance Optimizer: Added Windows working-set trimming + cache pruning, automatic buffer/texture release when minimized or Liquid Glass is inactive, 5-min background RAM optimization, live RAM monitor, and 'Clean RAM Now' button.",
+                    "• Core v1.4.0 Features Included: Live behind-window Liquid Glass compositor, 0.0-10.0 Blur slider, 4-side UV glass refraction, 8-way borderless resize, orange In-Game pause indicator, Waiting reconnect fallback, and duplicate-free AFK auto-replies.",
                 ];
 
                 for b in &bullets {

@@ -6,6 +6,8 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
+use crate::data::get_global_settings;
+use crate::system_priority::{set_process_priority, boost_started, boost_stopped};
 use steam_vent::auth::{
     AuthConfirmationHandler, DeviceConfirmationHandler, FileGuardDataStore,
     SharedSecretAuthConfirmationHandler, UserProvidedAuthConfirmationHandler,
@@ -48,7 +50,37 @@ pub enum BoostCommand {
         persona_state: PersonaState,
         afk_reply_custom: Option<String>,
     },
+    ClaimFreeGames(Vec<u32>),
     Stop,
+}
+
+/// Checks whether `current_hour` falls within [start_hour, end_hour) supporting midnight wrap-around.
+pub fn is_within_schedule(start_hour: u8, end_hour: u8, current_hour: u8) -> bool {
+    let s = start_hour % 24;
+    let e = end_hour % 24;
+    let c = current_hour % 24;
+    if s == e {
+        true
+    } else if s < e {
+        c >= s && c < e
+    } else {
+        c >= s || c < e
+    }
+}
+
+/// Dispatches a free-game license claim request to all currently connected account workers.
+pub fn claim_free_games_all_active(appids: Vec<u32>) -> usize {
+    if appids.is_empty() {
+        return 0;
+    }
+    let workers = get_workers().lock().unwrap();
+    let mut sent = 0usize;
+    for w in workers.values() {
+        if w.cmd_tx.send(BoostCommand::ClaimFreeGames(appids.clone())).is_ok() {
+            sent += 1;
+        }
+    }
+    sent
 }
 
 struct ActiveWorker {
@@ -144,6 +176,11 @@ pub fn update_presence(
 }
 
 pub fn start_boost(account: Arc<Mutex<Account>>) {
+    // Sistem önceliğini ayarla (Normal / BelowNormal / Idle)
+    let settings = get_global_settings();
+    set_process_priority(&settings.process_priority);
+    boost_started();
+
     let (id, username, password, _refresh_token, shared_secret, games, custom_title, persona_state, afk_reply_custom, proxy_url) = {
         let a = account.lock().unwrap();
         (
@@ -207,6 +244,7 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
         let mut rotation_ticks: u32 = 0;
         let mut inventory_ticks: u32 = 0;
         let mut title_refresh_ticks: u32 = 0;
+        let mut free_claim_ticks: u32 = 0;
 
         // Arka planda Steam Guard dinle
         let acc_guard_listener = acc_for_task.clone();
@@ -432,6 +470,7 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
             let mut legacy_friend_stream = connection.on::<CMsgClientFriendMsgIncoming>();
             let mut item_announcement_stream = connection.on::<CMsgClientItemAnnouncements>();
             let mut is_paused_for_game = false;
+            let mut is_paused_for_schedule = false;
             let mut initial_playing_app: u32 = 0;
 
             // Giriş başarılı, token'ı kaydet
@@ -524,6 +563,14 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
             let _ = connection.send(status_msg.clone()).await;
             debug_log::log_packet(&username, PacketDirection::Outbound, "CMsgClientChangeStatus", &format!("Persona: {:?}", current_persona), PacketCategory::Presence);
 
+            let init_settings = crate::data::get_global_settings();
+            if init_settings.enable_scheduler {
+                let now_hour = chrono::Timelike::hour(&Local::now()) as u8;
+                if !is_within_schedule(init_settings.scheduler_start_hour, init_settings.scheduler_end_hour, now_hour) {
+                    is_paused_for_schedule = true;
+                }
+            }
+
             if is_paused_for_game {
                 let app_name = {
                     let mut a = acc_for_task.lock().unwrap();
@@ -546,6 +593,11 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                     name
                 };
                 logger::log_warn(&format!("[{}] 🎮 Already in-game ({}). Boosting paused!", username, app_name));
+            } else if is_paused_for_schedule {
+                logger::log_info(&format!(
+                    "[{}] 🕒 Outside scheduled hours ({:02}:00 - {:02}:00). Waiting for schedule window...",
+                    username, init_settings.scheduler_start_hour, init_settings.scheduler_end_hour
+                ));
             } else if let Err(e) = connection.send(games_msg.clone()).await {
                 logger::log_error(&format!("[{}] Failed to send games played packet: {}", username, e));
             } else {
@@ -728,10 +780,46 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                                 let (s_msg, g_msg) = build_presence(&current_games, &current_title, current_persona, hours);
                                 status_msg = s_msg;
                                 games_msg = g_msg;
-                                if !is_paused_for_game {
+                                if !is_paused_for_game && !is_paused_for_schedule {
                                     let _ = connection.send(status_msg.clone()).await;
                                     let _ = connection.send(games_msg.clone()).await;
                                 }
+                            }
+                            BoostCommand::ClaimFreeGames(appids) => {
+                                let conn_c = connection.clone();
+                                let user_c = username.clone();
+                                let acc_c = acc_for_task.clone();
+                                tokio::spawn(async move {
+                                    let to_claim: Vec<u32> = {
+                                        let a = acc_c.lock().unwrap();
+                                        appids
+                                            .into_iter()
+                                            .filter(|id| !a.owned_games.iter().any(|g| g.app_id == *id))
+                                            .collect()
+                                    };
+                                    if !to_claim.is_empty() {
+                                        let granted = crate::free_games::claim_free_licenses(&conn_c, &user_c, to_claim).await;
+                                        if !granted.is_empty() {
+                                            let mut a = acc_c.lock().unwrap();
+                                            for gid in granted {
+                                                if !a.owned_games.iter().any(|g| g.app_id == gid) {
+                                                    let name = crate::free_games::PLUS_ONE_FREE_APPS
+                                                        .iter()
+                                                        .find(|(id, _)| *id == gid)
+                                                        .map(|(_, n)| (*n).to_string())
+                                                        .unwrap_or_else(|| format!("AppID {}", gid));
+                                                    a.owned_games.push(GameEntry::new(gid, name));
+                                                }
+                                            }
+                                            let owned_clone = a.owned_games.clone();
+                                            let sid = a.steam_id;
+                                            drop(a);
+                                            if sid != 0 {
+                                                crate::inventory::store_owned_games_cache(sid, owned_clone);
+                                            }
+                                        }
+                                    }
+                                });
                             }
                             BoostCommand::Stop => {
                                 break;
@@ -754,7 +842,11 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                             PacketCategory::Chat,
                         );
 
-                        logger::log_info(&format!("[{}] 📩 Chat message received (ID: {}): \"{}\"", username, from_id, text));
+                        let from_username = crate::telegram::get_runtime_accounts()
+                            .iter()
+                            .find_map(|arc| arc.lock().ok().and_then(|a| if a.steam_id == from_id { Some(a.username.clone()) } else { None }))
+                            .unwrap_or_else(|| "Friend".to_string());
+                        logger::log_info(&format!("[{}] 📩 Chat message received from {}: \"{}\"", username, from_username, text));
 
                         if from_id > 0 && from_id != my_steam_id && !is_echo && (entry_type == 1 || entry_type == 0) {
                             let global_settings = crate::data::get_global_settings();
@@ -864,7 +956,7 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                         }
                     }
 
-                    // 6. Steam Koleksiyon Kartı Düşürme Bildirimi (Item Drop & Market Value Tracker)
+                    // 6. Steam Koleksiyon Kartı & Yeni Envanter Öğesi Bildirimi
                     Some(Ok(item_announcement)) = item_announcement_stream.next() => {
                         let global_settings = crate::data::get_global_settings();
                         if global_settings.card_drop_tracking {
@@ -883,23 +975,137 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                                     process_card_drop(user_name.clone(), my_steam_id, source_app, asset_id, games_clone.clone()).await;
                                 }
                             });
+                        } else if global_settings.auto_send_drops_to_main || global_settings.auto_send_all_items_to_main {
+                            let all_items = global_settings.auto_send_all_items_to_main;
+                            let user_name = username.clone();
+                            tokio::spawn(async move {
+                                crate::inventory::trigger_auto_send_to_main(my_steam_id, user_name, all_items).await;
+                            });
                         }
                     }
 
-                    // 7. 60 saniyelik Keepalive, Akıllı Başlık Döngüsü ve Saat Sayacı
+                    // 7. 60 saniyelik Keepalive, Zamanlayıcı, Hedef Saat, Ücretsiz Oyun & Başlık Döngüsü
                     _ = interval.tick() => {
-                        if !is_paused_for_game {
+                        let global_settings = crate::data::get_global_settings();
+
+                        // Scheduler (saat aralığı) kontrolü
+                        if global_settings.enable_scheduler {
+                            let now_hour = chrono::Timelike::hour(&Local::now()) as u8;
+                            let in_window = is_within_schedule(
+                                global_settings.scheduler_start_hour,
+                                global_settings.scheduler_end_hour,
+                                now_hour,
+                            );
+                            if !in_window && !is_paused_for_schedule {
+                                is_paused_for_schedule = true;
+                                let _ = connection.send(CMsgClientGamesPlayed::new()).await;
+                                logger::log_info(&format!(
+                                    "[{}] 🕒 Scheduled hours ended ({:02}:00 - {:02}:00). Game boost paused until next window.",
+                                    username, global_settings.scheduler_start_hour, global_settings.scheduler_end_hour
+                                ));
+                            } else if in_window && is_paused_for_schedule {
+                                is_paused_for_schedule = false;
+                                if !is_paused_for_game {
+                                    let h = { acc_for_task.lock().unwrap().hours_boosted };
+                                    let (s_msg, g_msg) = build_presence(&current_games, &current_title, current_persona, h);
+                                    status_msg = s_msg;
+                                    games_msg = g_msg;
+                                    let _ = connection.send(status_msg.clone()).await;
+                                    let _ = connection.send(games_msg.clone()).await;
+                                    logger::log_success(&format!("[{}] 🕒 Scheduled window started — resuming boost!", username));
+                                }
+                            }
+                        } else if is_paused_for_schedule {
+                            is_paused_for_schedule = false;
+                            if !is_paused_for_game {
+                                let h = { acc_for_task.lock().unwrap().hours_boosted };
+                                let (s_msg, g_msg) = build_presence(&current_games, &current_title, current_persona, h);
+                                status_msg = s_msg;
+                                games_msg = g_msg;
+                                let _ = connection.send(status_msg.clone()).await;
+                                let _ = connection.send(games_msg.clone()).await;
+                            }
+                        }
+
+                        // Otomatik ücretsiz oyun alma (ayar açıksa: geçici %100 indirimler + unowned +1 oyunlar)
+                        if global_settings.auto_claim_free_games {
+                            free_claim_ticks += 1;
+                            let claim_every = global_settings.auto_claim_interval_mins.max(10);
+                            if free_claim_ticks >= claim_every {
+                                free_claim_ticks = 0;
+                                let conn_c = connection.clone();
+                                let user_c = username.clone();
+                                let acc_c = acc_for_task.clone();
+                                tokio::spawn(async move {
+                                    let scan = crate::free_games::find_all_claimable_free_games().await;
+                                    let ids: Vec<u32> = {
+                                        let a = acc_c.lock().unwrap();
+                                        scan.all_appids()
+                                            .into_iter()
+                                            .filter(|id| !a.owned_games.iter().any(|g| g.app_id == *id))
+                                            .collect()
+                                    };
+                                    if !ids.is_empty() {
+                                        let _ = crate::free_games::claim_free_licenses(&conn_c, &user_c, ids).await;
+                                    }
+                                });
+                            }
+                        }
+
+                        if !is_paused_for_game && !is_paused_for_schedule {
+                            let mut presence_changed = false;
+                            let mut finished_names: Vec<String> = Vec::new();
+                            let delta_h = 1.0 / 60.0;
+
+                            for g in &mut current_games {
+                                g.boosted_hours += delta_h;
+                            }
+                            current_games.retain(|g| {
+                                if let Some(target) = g.target_hours {
+                                    if target > 0.0 && g.boosted_hours >= target {
+                                        finished_names.push(format!("{} ({:.1}h/{:.1}h)", g.name, g.boosted_hours, target));
+                                        return false;
+                                    }
+                                }
+                                true
+                            });
+
                             let hours = {
                                 let mut a = acc_for_task.lock().unwrap();
                                 if !matches!(a.status, AccountStatus::Boosting) {
                                     break;
                                 }
-                                a.hours_boosted += 1.0 / 60.0;
+                                a.hours_boosted += delta_h;
+                                for ag in &mut a.games {
+                                    if let Some(cg) = current_games.iter().find(|c| c.app_id == ag.app_id) {
+                                        ag.boosted_hours = cg.boosted_hours;
+                                    } else if let Some(target) = ag.target_hours {
+                                        if target > 0.0 && ag.boosted_hours + delta_h >= target {
+                                            ag.boosted_hours = target;
+                                        }
+                                    }
+                                }
+                                if !finished_names.is_empty() {
+                                    a.games.retain(|ag| current_games.iter().any(|c| c.app_id == ag.app_id));
+                                }
                                 a.hours_boosted
                             };
 
-                            let mut presence_changed = false;
-                            let global_settings = crate::data::get_global_settings();
+                            if !finished_names.is_empty() {
+                                logger::log_success(&format!(
+                                    "[{}] 🎯 Target hours reached for: {}. Removed from active boost.",
+                                    username,
+                                    finished_names.join(", ")
+                                ));
+                                presence_changed = true;
+                                if current_games.is_empty() && current_title.trim().is_empty() {
+                                    logger::log_info(&format!("[{}] All game hour targets completed. Stopping boost.", username));
+                                    let _ = connection.send(CMsgClientGamesPlayed::new()).await;
+                                    let mut a = acc_for_task.lock().unwrap();
+                                    a.status = AccountStatus::Idle;
+                                    return;
+                                }
+                            }
 
                             // Dinamik Başlık Döngüsü (Smart Status Scenarios)
                             rotation_ticks += 1;
@@ -1013,6 +1219,7 @@ pub fn submit_guard_code(account_id: u64, code: &str) {
 }
 
 pub fn stop_boost(account_id: u64, account: Arc<Mutex<Account>>) {
+    boost_stopped();
     {
         let workers = get_workers().lock().unwrap();
         if let Some(worker) = workers.get(&account_id) {
@@ -1183,54 +1390,21 @@ async fn process_card_drop(
 
     let global_settings = crate::data::get_global_settings();
 
-    // Update total_cards_earned on runtime account & optionally auto-send newly dropped cards to Main Account
-    let mut source_tok: Option<String> = None;
-    let mut source_proxy: Option<String> = None;
+    // Update total_cards_earned on runtime account & optionally auto-send newly dropped cards/items to Main Account
     for arc in crate::telegram::get_runtime_accounts() {
         if let Ok(mut a) = arc.lock() {
             if (my_steam_id > 0 && a.steam_id == my_steam_id) || a.username == username {
                 a.total_cards_earned += 1;
-                source_tok = a.refresh_token.clone();
-                source_proxy = a.proxy.clone();
                 break;
             }
         }
     }
 
-    if global_settings.auto_send_drops_to_main
-        && global_settings.auto_send_main_steam_id != 0
-        && my_steam_id != 0
-        && my_steam_id != global_settings.auto_send_main_steam_id
-        && source_tok.is_some()
-    {
-        let target_sid = global_settings.auto_send_main_steam_id;
-        let trade_url = if global_settings.auto_send_main_trade_url.trim().is_empty() {
-            None
-        } else {
-            Some(global_settings.auto_send_main_trade_url.trim().to_string())
-        };
+    if global_settings.auto_send_drops_to_main || global_settings.auto_send_all_items_to_main {
+        let all_items = global_settings.auto_send_all_items_to_main;
         let src_user = username.clone();
         tokio::spawn(async move {
-            let inv = crate::inventory::fetch_detailed_inventory(my_steam_id, source_proxy.clone()).await;
-            let cards: Vec<_> = inv
-                .into_iter()
-                .filter(|it| it.tradable && it.app_id == 753)
-                .collect();
-            if !cards.is_empty() {
-                let res = crate::inventory::execute_consolidate_trade(
-                    src_user,
-                    format!("Main ({})", target_sid),
-                    target_sid,
-                    trade_url,
-                    cards,
-                    source_tok,
-                    source_proxy,
-                )
-                .await;
-                if matches!(res.status, crate::inventory::TradeOfferStatus::Error) {
-                    logger::log_warn(&format!("📦 [Auto-Send Cards] {}", res.message));
-                }
-            }
+            crate::inventory::trigger_auto_send_to_main(my_steam_id, src_user, all_items).await;
         });
     }
 
@@ -1239,5 +1413,22 @@ async fn process_card_drop(
             "🃏 *[Trading Card Dropped!]* [{}]\n🎮 *Game:* {}\n💎 *Card:* {}\n💰 *Market Price:* {}",
             username, game_name, final_card, final_price
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_within_schedule;
+
+    #[test]
+    fn test_schedule_windows() {
+        assert!(is_within_schedule(2, 9, 5));
+        assert!(!is_within_schedule(2, 9, 10));
+        // Wrap-around midnight window 22:00..06:00
+        assert!(is_within_schedule(22, 6, 23));
+        assert!(is_within_schedule(22, 6, 3));
+        assert!(!is_within_schedule(22, 6, 12));
+        // Equal hours mean 24h active
+        assert!(is_within_schedule(0, 0, 15));
     }
 }

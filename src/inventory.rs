@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
-use crate::data::{ActiveDropGame, InventoryItem, SellStrategy};
+use crate::data::{ActiveDropGame, InventoryItem, PriceHistory, SellStrategy};
+use crate::discord::notify_card_drop;
 use crate::logger;
+use crate::notifications::show_toast;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AccountInventoryInfo {
@@ -30,11 +32,25 @@ static CARD_DROPS: OnceLock<Mutex<Vec<CardDropEvent>>> = OnceLock::new();
 pub fn record_card_drop(event: CardDropEvent) {
     let drops = CARD_DROPS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut lock) = drops.lock() {
-        lock.push(event);
+        lock.push(event.clone());
         if lock.len() > 100 {
             lock.remove(0);
         }
     }
+
+    // Windows toast bildirimi
+    show_toast(
+        &format!("🃏 Kart Düştü! - {}", event.game_name),
+        &format!("Kart: {} | Fiyat: {}", event.card_name, event.market_price),
+    );
+
+    // Discord webhook bildirimi
+    notify_card_drop(
+        &event.username,
+        &event.game_name,
+        &event.card_name,
+        &event.market_price,
+    );
 }
 
 pub fn get_recent_card_drops() -> Vec<CardDropEvent> {
@@ -42,8 +58,35 @@ pub fn get_recent_card_drops() -> Vec<CardDropEvent> {
     drops.lock().map(|l| l.clone()).unwrap_or_default()
 }
 
+/// Kart düşüş geçmişini CSV olarak dışa aktarır
+pub fn export_card_drops_csv(path: &std::path::Path) -> Result<(), String> {
+    let drops = get_recent_card_drops();
+    if drops.is_empty() {
+        return Err("Dışa aktarılacak kart düşüş kaydı bulunamadı.".to_string());
+    }
+    let mut csv = String::from("timestamp,username,game_name,card_name,market_price\n");
+    for drop in &drops {
+        csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            drop.timestamp,
+            drop.username,
+            drop.game_name,
+            drop.card_name,
+            drop.market_price
+        ));
+    }
+    std::fs::write(path, csv)
+        .map(|_| ())
+        .map_err(|e| format!("Kart düşüş CSV dışa aktarma hatası: {}", e))
+}
+
 static INVENTORY_CACHE: OnceLock<Mutex<HashMap<u64, AccountInventoryInfo>>> = OnceLock::new();
-static DETAILED_INVENTORY_CACHE: OnceLock<Mutex<HashMap<u64, Vec<InventoryItem>>>> = OnceLock::new();
+struct CachedInventory {
+    items: Vec<InventoryItem>,
+    fetched_at: Instant,
+}
+
+static DETAILED_INVENTORY_CACHE: OnceLock<Mutex<HashMap<u64, CachedInventory>>> = OnceLock::new();
 static ACTIVE_DROPS_CACHE: OnceLock<Mutex<HashMap<u64, Vec<ActiveDropGame>>>> = OnceLock::new();
 
 fn get_cache() -> &'static Mutex<HashMap<u64, AccountInventoryInfo>> {
@@ -54,19 +97,55 @@ pub fn get_account_inventory(steam_id: u64) -> Option<AccountInventoryInfo> {
     get_cache().lock().ok().and_then(|c| c.get(&steam_id).cloned())
 }
 
-fn get_detailed_cache() -> &'static Mutex<HashMap<u64, Vec<InventoryItem>>> {
+fn get_detailed_cache() -> &'static Mutex<HashMap<u64, CachedInventory>> {
     DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn get_cached_detailed_inventory(steam_id: u64) -> Vec<InventoryItem> {
     let cache = DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    cache.lock().ok().and_then(|c| c.get(&steam_id).cloned()).unwrap_or_default()
+    if let Ok(c) = cache.lock() {
+        if let Some(ci) = c.get(&steam_id) {
+            // Süresi dolmuşsa bile eskisini döndür (boş görünmemesi için),
+            // ancak işlemciye sinyal vermek için yeni veri çekilmeli.
+            return ci.items.clone();
+        }
+    }
+    Vec::new()
 }
 
 pub fn set_cached_detailed_inventory(steam_id: u64, items: Vec<InventoryItem>) {
     let cache = DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut c) = cache.lock() {
-        c.insert(steam_id, items);
+        c.insert(steam_id, CachedInventory { items, fetched_at: Instant::now() });
+    }
+}
+
+/// Maksimum cache'lenen hesap sayısı (bellek koruması için)
+const MAX_CACHED_ACCOUNTS: usize = 50;
+
+/// Cache boyutunu sınırlar: en eski hesapları çıkarır.
+pub fn prune_inventory_cache() {
+    let cache = DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > MAX_CACHED_ACCOUNTS {
+            // En eski fetched_at'ye sahip hesapları çıkar
+            let mut entries: Vec<(u64, Instant)> = c.iter()
+                .map(|(sid, ci)| (*sid, ci.fetched_at))
+                .collect();
+            entries.sort_by_key(|(_, t)| *t);
+            let to_remove = entries.len().saturating_sub(MAX_CACHED_ACCOUNTS);
+            for (sid, _) in entries.iter().take(to_remove) {
+                c.remove(sid);
+            }
+        }
+    }
+}
+
+/// Cache'i zorla geçersiz kılar (yeni bir şey geldiğinde çağrılmalı)
+pub fn invalidate_inventory_cache(steam_id: u64) {
+    let cache = DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut c) = cache.lock() {
+        c.remove(&steam_id);
     }
 }
 
@@ -79,6 +158,35 @@ pub fn set_cached_active_drops(steam_id: u64, drops: Vec<ActiveDropGame>) {
     let cache = ACTIVE_DROPS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut c) = cache.lock() {
         c.insert(steam_id, drops);
+    }
+}
+
+/// Shrinks internal caches and trims oversized price history to keep RAM low.
+pub fn prune_caches() {
+    prune_inventory_cache();
+    if let Ok(mut c) = get_live_price_cache().lock() {
+        if c.len() > 400 {
+            c.clear();
+        }
+        c.shrink_to_fit();
+    }
+    if let Ok(mut c) = get_detailed_cache().lock() {
+        for v in c.values_mut() {
+            v.items.shrink_to_fit();
+        }
+        c.shrink_to_fit();
+    }
+    if let Ok(mut c) = get_cache().lock() {
+        c.shrink_to_fit();
+    }
+    if let Some(drops) = CARD_DROPS.get() {
+        if let Ok(mut l) = drops.lock() {
+            if l.len() > 50 {
+                let drain_n = l.len() - 50;
+                l.drain(0..drain_n);
+            }
+            l.shrink_to_fit();
+        }
     }
 }
 
@@ -242,43 +350,69 @@ pub async fn fetch_detailed_inventory(steam_id: u64, proxy_url: Option<String>) 
     ];
 
     for (app_id, context_id, label) in endpoints {
-        let url = format!(
-            "https://steamcommunity.com/inventory/{}/{}/{}?l=english&count=500",
-            steam_id, app_id, context_id
-        );
+        let mut start_asset_id: Option<String> = None;
+        for _page in 0..15 {
+            let url = if let Some(ref start_id) = start_asset_id {
+                format!(
+                    "https://steamcommunity.com/inventory/{}/{}/{}?l=english&count=500&start_assetid={}",
+                    steam_id, app_id, context_id, start_id
+                )
+            } else {
+                format!(
+                    "https://steamcommunity.com/inventory/{}/{}/{}?l=english&count=500",
+                    steam_id, app_id, context_id
+                )
+            };
 
-        let req1 = client
-            .get(&url)
-            .header("Referer", &referer)
-            .header("Accept", "application/json, text/javascript, */*; q=0.01");
-        let req2 = direct_client
-            .get(&url)
-            .header("Referer", &referer)
-            .header("Accept", "application/json, text/javascript, */*; q=0.01");
+            let req1 = client
+                .get(&url)
+                .header("Referer", &referer)
+                .header("Accept", "application/json, text/javascript, */*; q=0.01");
+            let req2 = direct_client
+                .get(&url)
+                .header("Referer", &referer)
+                .header("Accept", "application/json, text/javascript, */*; q=0.01");
 
-        let resp_res = if proxy_url.is_some() {
-            match req1.send().await {
-                Ok(r) => Ok(r),
-                Err(e) => {
-                    logger::log_warn(&format!("Proxy failed for {} inventory: {}, falling back to direct", label, e));
-                    req2.send().await
-                }
-            }
-        } else {
-            req2.send().await
-        };
-
-        if let Ok(resp) = resp_res {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    parse_inventory_json(&json, &mut items, app_id);
+            let resp_res = if proxy_url.is_some() {
+                match req1.send().await {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        logger::log_warn(&format!("Proxy failed for {} inventory: {}, falling back to direct", label, e));
+                        req2.send().await
+                    }
                 }
             } else {
-                logger::log_warn(&format!("Steam inventory API returned HTTP {} for {}", resp.status(), label));
+                req2.send().await
+            };
+
+            let mut has_more = false;
+            if let Ok(resp) = resp_res {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        parse_inventory_json(&json, &mut items, app_id);
+                        let more = json.get("more_items").and_then(|m| m.as_i64()).unwrap_or(0) == 1
+                            || json.get("more_items").and_then(|m| m.as_bool()).unwrap_or(false);
+                        if more {
+                            if let Some(last) = json.get("last_assetid").and_then(|v| v.as_str()) {
+                                if !last.is_empty() && start_asset_id.as_deref() != Some(last) {
+                                    start_asset_id = Some(last.to_string());
+                                    has_more = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    logger::log_warn(&format!("Steam inventory API returned HTTP {} for {}", resp.status(), label));
+                }
             }
+
+            if !has_more {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     logger::log_success(&format!("Successfully loaded {} inventory items for SteamID {}", items.len(), steam_id));
@@ -437,8 +571,39 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
 
 static LIVE_PRICE_CACHE: OnceLock<Mutex<HashMap<(u32, String), (f64, f64)>>> = OnceLock::new();
 
+/// Fiyat geçmişi önbelleği: market_hash_name -> PriceHistory
+static PRICE_HISTORY_CACHE: OnceLock<Mutex<HashMap<String, PriceHistory>>> = OnceLock::new();
+
 fn get_live_price_cache() -> &'static Mutex<HashMap<(u32, String), (f64, f64)>> {
     LIVE_PRICE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_price_history_cache() -> &'static Mutex<HashMap<String, PriceHistory>> {
+    PRICE_HISTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Kaydedilmiş fiyat geçmişini döndürür
+pub fn get_price_history(market_hash_name: &str) -> Option<PriceHistory> {
+    if let Ok(c) = get_price_history_cache().lock() {
+        c.get(market_hash_name).cloned()
+    } else {
+        None
+    }
+}
+
+/// Yeni fiyatı kaydeder (değiştiyse)
+pub fn record_price(market_hash_name: &str, price: f64) {
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    if let Ok(mut c) = get_price_history_cache().lock() {
+        let entry = c.entry(market_hash_name.to_string()).or_insert_with(PriceHistory::new);
+        // Son fiyattan farklıysa kaydet
+        if let Some(last) = entry.entries.last() {
+            if (last.price - price).abs() < 0.001 {
+                return;
+            }
+        }
+        entry.add(timestamp, price);
+    }
 }
 
 pub fn get_cached_item_price(app_id: u32, market_hash_name: &str) -> Option<(f64, f64)> {
@@ -506,6 +671,7 @@ pub async fn fetch_market_price(market_hash_name: &str, app_id: u32, proxy_url: 
                         if let Some(price) = price_opt {
                             let receives = calculate_seller_receives(price);
                             set_cached_item_price(app_id, market_hash_name, (price, receives));
+                            record_price(market_hash_name, price);
                             return Some((price, receives));
                         }
                     }
@@ -528,7 +694,7 @@ pub async fn update_inventory_market_prices(
         if let Some((price, receives)) = fetch_market_price(&market_hash_name, app_id, proxy_url.clone()).await {
             if let Ok(mut cache) = get_detailed_cache().lock() {
                 if let Some(items) = cache.get_mut(&steam_id) {
-                    for it in items.iter_mut() {
+                    for it in items.items.iter_mut() {
                         if it.app_id == app_id && it.market_hash_name == market_hash_name {
                             it.market_price = Some(price);
                             it.user_receives = Some(receives);
@@ -693,7 +859,7 @@ pub async fn execute_bulk_sell(
     refresh_token: Option<String>,
     steam_id: u64,
     proxy_url: Option<String>,
-    _identity_secret: Option<String>,
+    identity_secret: Option<String>,
 ) -> BulkSellResult {
     let mut total_sold = 0;
     let mut total_gross = 0.0;
@@ -823,12 +989,47 @@ pub async fn execute_bulk_sell(
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
+    let mut final_mobile_conf_count: usize = mobile_confirmation_count;
+    if mobile_confirmation_count > 0 {
+        if let Some(ref id_sec) = identity_secret.as_deref().filter(|s| !s.trim().is_empty()) {
+            let sid = if steam_id != 0 {
+                steam_id
+            } else {
+                extract_steam_id_from_cookie(&steam_login_secure).unwrap_or(0)
+            };
+            if sid != 0 {
+                match confirm_mobile_confirmations(
+                    &session_id,
+                    &steam_login_secure,
+                    sid,
+                    id_sec,
+                    None,
+                    proxy_url.as_deref(),
+                )
+                .await
+                {
+                    Ok(confirmed) if confirmed > 0 => {
+                        final_mobile_conf_count = final_mobile_conf_count.saturating_sub(confirmed);
+                        logger::log_success(&format!(
+                            "📱 [Market Auto-Confirm] Confirmed {} listing(s) via identity_secret!",
+                            confirmed
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        logger::log_warn(&format!("⚠️ [Market Auto-Confirm] {}", e));
+                    }
+                }
+            }
+        }
+    }
+
     BulkSellResult {
         total_sold,
         total_gross,
         total_net,
-        requires_mobile_confirmation: mobile_confirmation_count > 0,
-        mobile_confirmation_count,
+        requires_mobile_confirmation: final_mobile_conf_count > 0,
+        mobile_confirmation_count: final_mobile_conf_count,
         error_count,
         error_message: last_error,
         sold_asset_ids,
@@ -884,19 +1085,30 @@ pub async fn check_inventory_tracker(
 
     let old_info = get_account_inventory(steam_id);
     if let Some(ref prev) = old_info {
+        let global_settings = crate::data::get_global_settings();
         if prev.card_count > 0 && card_count > prev.card_count {
             let diff = card_count - prev.card_count;
             logger::log_success(&format!(
                 "🃏 [CARD DROP] [{}] +{} new trading card(s) dropped! Total: {} cards",
                 username, diff, card_count
             ));
-            let global_settings = crate::data::get_global_settings();
             if global_settings.telegram_notify_cards {
                 crate::telegram::send_telegram_alert(&format!(
                     "🃏 *[Trading Card Dropped!]* [{}]\n+{} new card(s) added to inventory! Total cards: {}",
                     username, diff, card_count
                 ));
             }
+        }
+        let has_new_items = total > prev.total_items;
+        let has_new_cards = card_count > prev.card_count;
+        if (global_settings.auto_send_all_items_to_main && has_new_items)
+            || (global_settings.auto_send_drops_to_main && has_new_cards)
+        {
+            let all_items = global_settings.auto_send_all_items_to_main;
+            let user_c = username.clone();
+            tokio::spawn(async move {
+                trigger_auto_send_to_main(steam_id, user_c, all_items).await;
+            });
         }
     }
 
@@ -915,6 +1127,86 @@ pub async fn check_inventory_tracker(
     }
 
     Some(info)
+}
+
+static AUTO_SEND_COOLDOWN: OnceLock<Mutex<HashMap<u64, std::time::Instant>>> = OnceLock::new();
+
+/// Sends newly arrived tradable items (cards only or all items) from an alt account
+/// to the configured Target Main Account, debounced per account to batch simultaneous drops.
+pub async fn trigger_auto_send_to_main(my_steam_id: u64, username: String, all_items: bool) {
+    let global_settings = crate::data::get_global_settings();
+    if my_steam_id == 0
+        || global_settings.auto_send_main_steam_id == 0
+        || my_steam_id == global_settings.auto_send_main_steam_id
+    {
+        return;
+    }
+
+    {
+        let map = AUTO_SEND_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = map.lock() {
+            let now = std::time::Instant::now();
+            if let Some(last) = guard.get(&my_steam_id) {
+                if now.duration_since(*last) < Duration::from_secs(45) {
+                    return;
+                }
+            }
+            guard.insert(my_steam_id, now);
+        }
+    }
+
+    let mut source_tok: Option<String> = None;
+    let mut source_proxy: Option<String> = None;
+    let mut source_id_secret: Option<String> = None;
+    for arc in crate::telegram::get_runtime_accounts() {
+        if let Ok(a) = arc.lock() {
+            if a.steam_id == my_steam_id || a.username == username {
+                source_tok = a.refresh_token.clone();
+                source_proxy = a.proxy.clone();
+                source_id_secret = a.identity_secret.clone();
+                break;
+            }
+        }
+    }
+
+    if source_tok.as_deref().map(|t| t.trim().is_empty()).unwrap_or(true) {
+        return;
+    }
+
+    let target_sid = global_settings.auto_send_main_steam_id;
+    let trade_url = if global_settings.auto_send_main_trade_url.trim().is_empty() {
+        None
+    } else {
+        Some(global_settings.auto_send_main_trade_url.trim().to_string())
+    };
+
+    let inv = fetch_detailed_inventory(my_steam_id, source_proxy.clone()).await;
+    let items_to_send: Vec<_> = inv
+        .into_iter()
+        .filter(|it| it.tradable && (all_items || it.app_id == 753))
+        .collect();
+
+    if items_to_send.is_empty() {
+        return;
+    }
+
+    let label = if all_items { "Auto-Send Items" } else { "Auto-Send Cards" };
+    let res = execute_consolidate_trade(
+        username,
+        format!("Main ({})", target_sid),
+        target_sid,
+        trade_url,
+        items_to_send,
+        source_tok,
+        source_proxy,
+        source_id_secret,
+    )
+    .await;
+    if matches!(res.status, TradeOfferStatus::Error) {
+        logger::log_warn(&format!("📦 [{}] {}", label, res.message));
+    } else {
+        invalidate_inventory_cache(my_steam_id);
+    }
 }
 
 /// Asynchronously fetch Steam profile avatar URL (supporting static and animated avatars / GIF)
@@ -1127,7 +1419,8 @@ pub struct ConsolidateTradeResult {
     pub message: String,
 }
 
-/// Sends a Steam Trade Offer from a source alt account to a target main account
+/// Sends a Steam Trade Offer from a source alt account to a target main account.
+/// When `source_identity_secret` is provided and Steam requires mobile confirmation, automatically approves via `mobileconf`.
 pub async fn execute_consolidate_trade(
     source_username: String,
     target_username: String,
@@ -1136,6 +1429,7 @@ pub async fn execute_consolidate_trade(
     items: Vec<InventoryItem>,
     source_refresh_token: Option<String>,
     proxy_url: Option<String>,
+    source_identity_secret: Option<String>,
 ) -> ConsolidateTradeResult {
     let item_count = items.len();
     if item_count == 0 {
@@ -1391,16 +1685,68 @@ pub async fn execute_consolidate_trade(
                 if let Some(offer_id) = json.get("tradeofferid").and_then(|v| v.as_str()) {
                     let needs_conf = json.get("needs_mobile_confirmation").and_then(|v| v.as_bool()).unwrap_or(false)
                         || json.get("needs_email_confirmation").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let status = if needs_conf {
+                    let mut final_status = if needs_conf {
                         TradeOfferStatus::PendingConfirmation
                     } else {
                         TradeOfferStatus::Sent
                     };
+                    let mut final_msg = if needs_conf {
+                        format!("Offer #{} created — Mobile/Email confirmation required.", offer_id)
+                    } else {
+                        format!("Offer #{} sent successfully!", offer_id)
+                    };
+
+                    if needs_conf {
+                        if let Some(ref id_sec) = source_identity_secret.as_deref().filter(|s| !s.trim().is_empty()) {
+                            if let Some(src_sid) = extract_steam_id_from_cookie(&steam_login_secure) {
+                                tokio::time::sleep(Duration::from_millis(650)).await;
+                                match confirm_mobile_confirmations(
+                                    &active_session_id,
+                                    &steam_login_secure,
+                                    src_sid,
+                                    id_sec,
+                                    Some(offer_id),
+                                    proxy_url.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(confirmed) if confirmed > 0 => {
+                                        final_status = TradeOfferStatus::Sent;
+                                        final_msg = format!(
+                                            "Offer #{} sent & auto-confirmed via identity_secret!",
+                                            offer_id
+                                        );
+                                        logger::log_success(&format!(
+                                            "📱 [Consolidate Auto-Confirm] Offer #{} approved via identity_secret ({})",
+                                            offer_id, source_username
+                                        ));
+                                    }
+                                    Ok(_) => {
+                                        final_msg = format!(
+                                            "Offer #{} created — no matching mobile confirmation found yet; confirm on phone.",
+                                            offer_id
+                                        );
+                                    }
+                                    Err(e) => {
+                                        logger::log_warn(&format!(
+                                            "⚠️ [Consolidate Auto-Confirm] {} ({})",
+                                            e, source_username
+                                        ));
+                                        final_msg = format!(
+                                            "Offer #{} created — auto-confirm failed ({}); confirm on phone.",
+                                            offer_id, e
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Remove offered assets from cached inventories so they cannot be re-sent as stale assets
                     let sent_ids: std::collections::HashSet<&str> = items.iter().map(|it| it.asset_id.as_str()).collect();
                     if let Ok(mut cache) = get_detailed_cache().lock() {
                         for inv in cache.values_mut() {
-                            inv.retain(|it| !sent_ids.contains(it.asset_id.as_str()));
+                            inv.items.retain(|it| !sent_ids.contains(it.asset_id.as_str()));
                         }
                     }
                     logger::log_success(&format!(
@@ -1412,12 +1758,8 @@ pub async fn execute_consolidate_trade(
                         target_username,
                         item_count,
                         trade_offer_id: Some(offer_id.to_string()),
-                        status,
-                        message: if needs_conf {
-                            format!("Offer #{} created — Mobile/Email confirmation required.", offer_id)
-                        } else {
-                            format!("Offer #{} sent successfully!", offer_id)
-                        },
+                        status: final_status,
+                        message: final_msg,
                     }
                 } else {
                     let raw_err = json
@@ -1491,4 +1833,251 @@ fn strip_html_tags(input: &str) -> String {
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_steam_id_from_cookie(steam_login_secure: &str) -> Option<u64> {
+    let raw = steam_login_secure
+        .split("%7C")
+        .next()
+        .and_then(|s| s.split('|').next())
+        .unwrap_or("")
+        .trim();
+    raw.parse::<u64>().ok().filter(|&id| id > 76561197960265728)
+}
+
+fn generate_confirmation_key(secret_bytes: &[u8], time_secs: u64, tag: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+
+    type HmacSha1 = Hmac<Sha1>;
+    let mut mac = HmacSha1::new_from_slice(secret_bytes).map_err(|e| format!("Invalid identity_secret: {}", e))?;
+    mac.update(&time_secs.to_be_bytes());
+    mac.update(tag.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    Ok(base64::engine::general_purpose::STANDARD.encode(digest))
+}
+
+fn derive_device_id(steam_id: u64) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(steam_id.to_string().as_bytes());
+    let hash = hasher.finalize();
+    let hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+    format!(
+        "android:{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Fetches the Trade URL for an account using its active Steam Web session (`refresh_token`).
+pub async fn fetch_account_trade_url(
+    refresh_token: String,
+    proxy_url: Option<String>,
+) -> Result<String, String> {
+    if refresh_token.trim().is_empty() {
+        return Err("Account has no Steam session token (QR login required).".to_string());
+    }
+    let (session_id, steam_login_secure) = get_steam_web_session(&refresh_token, proxy_url.as_deref()).await?;
+    let cookie_header = format!("sessionid={}; steamLoginSecure={};", session_id, steam_login_secure);
+
+    let mut client_builder = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .cookie_store(false)
+        .timeout(Duration::from_secs(12));
+    if let Some(ref p) = proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(prx) = reqwest::Proxy::all(*p) {
+            client_builder = client_builder.proxy(prx);
+        }
+    }
+    let client = client_builder.build().unwrap_or_default();
+
+    let resp = client
+        .get("https://steamcommunity.com/my/tradeoffers/privacy")
+        .header("Cookie", &cookie_header)
+        .send()
+        .await
+        .map_err(|e| format!("Network error fetching Trade URL: {}", e))?;
+
+    let html = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading Trade URL page: {}", e))?;
+
+    let needle = "https://steamcommunity.com/tradeoffer/new/?partner=";
+    if let Some(start) = html.find(needle) {
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| c == '"' || c == '\'' || c == '<' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let found = rest[..end].replace("&amp;", "&").trim().to_string();
+        if found.contains("token=") {
+            return Ok(found);
+        }
+    }
+
+    Err("Could not locate Trade URL on Steam privacy page (session may need QR re-login).".to_string())
+}
+
+/// Automatically approves pending Steam Mobile Confirmations using a Base64 `identity_secret`.
+/// If `target_creator_id` is Some(offer_id), confirms only confirmations matching that trade offer ID (if present).
+pub async fn confirm_mobile_confirmations(
+    session_id: &str,
+    steam_login_secure: &str,
+    steam_id: u64,
+    identity_secret_b64: &str,
+    target_creator_id: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<usize, String> {
+    use base64::Engine as _;
+
+    let secret_bytes = base64::engine::general_purpose::STANDARD
+        .decode(identity_secret_b64.trim())
+        .map_err(|e| format!("Invalid Base64 identity_secret: {}", e))?;
+
+    let time_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let conf_key = generate_confirmation_key(&secret_bytes, time_secs, "conf")?;
+    let device_id = derive_device_id(steam_id);
+
+    let mut client_builder = reqwest::Client::builder()
+        .user_agent("Dalvik/2.1.0 (Linux; U; Android 13; Steam App / 3.6.0)")
+        .cookie_store(false)
+        .timeout(Duration::from_secs(12));
+    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        if let Ok(prx) = reqwest::Proxy::all(p) {
+            client_builder = client_builder.proxy(prx);
+        }
+    }
+    let client = client_builder.build().unwrap_or_default();
+
+    let cookie_header = format!(
+        "sessionid={}; steamLoginSecure={}; mobileClient=android; mobileClientVersion=777777 3.6.0;",
+        session_id, steam_login_secure
+    );
+
+    let list_url = format!(
+        "https://steamcommunity.com/mobileconf/getlist?p={}&a={}&k={}&t={}&m=react&tag=conf",
+        crate::data::urlencoding_encode(&device_id),
+        steam_id,
+        crate::data::urlencoding_encode(&conf_key),
+        time_secs
+    );
+
+    let list_resp = client
+        .get(&list_url)
+        .header("Cookie", &cookie_header)
+        .send()
+        .await
+        .map_err(|e| format!("MobileConf list request failed: {}", e))?;
+
+    let body = list_resp
+        .text()
+        .await
+        .map_err(|e| format!("MobileConf read failed: {}", e))?;
+
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| "Unexpected response from Steam mobileconf/getlist (check identity_secret or session)".to_string())?;
+
+    if !json.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let msg = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Steam rejected mobileconf/getlist (verify identity_secret)");
+        return Err(msg.to_string());
+    }
+
+    let confs = match json.get("conf").and_then(|v| v.as_array()) {
+        Some(arr) => arr,
+        None => return Ok(0),
+    };
+
+    let mut confirmed_count = 0usize;
+    for entry in confs {
+        let cid = entry
+            .get("id")
+            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let ck = entry
+            .get("nonce")
+            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let creator_id = entry
+            .get("creator_id")
+            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let conf_type = entry.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+
+        if cid.is_empty() || ck.is_empty() {
+            continue;
+        }
+        if let Some(target_id) = target_creator_id {
+            if !creator_id.is_empty() && creator_id != target_id {
+                continue;
+            }
+        } else if conf_type != 3 && conf_type != 0 {
+            // For bulk market sell auto-confirm, focus on market listing confirmations (type 3)
+            continue;
+        }
+
+        let op_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let allow_key = generate_confirmation_key(&secret_bytes, op_time, "allow")?;
+        let op_url = format!(
+            "https://steamcommunity.com/mobileconf/ajaxop?op=allow&p={}&a={}&k={}&t={}&m=react&tag=allow&cid={}&ck={}",
+            crate::data::urlencoding_encode(&device_id),
+            steam_id,
+            crate::data::urlencoding_encode(&allow_key),
+            op_time,
+            crate::data::urlencoding_encode(&cid),
+            crate::data::urlencoding_encode(&ck)
+        );
+
+        if let Ok(op_resp) = client.get(&op_url).header("Cookie", &cookie_header).send().await {
+            if let Ok(op_json) = op_resp.json::<serde_json::Value>().await {
+                if op_json.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    confirmed_count += 1;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    Ok(confirmed_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_steam_id_from_cookie() {
+        assert_eq!(
+            extract_steam_id_from_cookie("76561198012345678%7C%7CeyJhbGci"),
+            Some(76561198012345678)
+        );
+        assert_eq!(
+            extract_steam_id_from_cookie("76561198012345678||eyJhbGci"),
+            Some(76561198012345678)
+        );
+        assert_eq!(extract_steam_id_from_cookie("invalid"), None);
+    }
+
+    #[test]
+    fn test_device_id_and_conf_key() {
+        let did = derive_device_id(76561198012345678);
+        assert!(did.starts_with("android:"));
+        assert_eq!(did.len(), 8 + 36);
+        let key = generate_confirmation_key(b"test_secret_bytes", 1_700_000_000, "conf").unwrap();
+        assert!(!key.is_empty());
+    }
 }

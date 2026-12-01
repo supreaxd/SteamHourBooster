@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, FontId, RichText, Rounding, ScrollArea, Stroke
 use crate::data::{Account, AccountStatus, CustomThemeColors, GameEntry, PersonaState, ThemeMode};
 use crate::i18n::Strings;
 use crate::ui::theme::ThemeEngine;
+use crate::account_health::assess_health;
 
 pub struct AccountsView {
     pub editing_account: Option<Account>,
@@ -162,20 +163,31 @@ impl AccountsView {
                                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                                     .show(ui, |ui| {
                                     let mut to_remove_idx: Option<usize> = None;
-                                    for (idx, g) in acc.games.iter().enumerate() {
+                                    let games_len = acc.games.len();
+                                    for (idx, g) in acc.games.iter_mut().enumerate() {
                                         ui.horizontal(|ui| {
                                             let img_url = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{}/capsule_sm_120.jpg", g.app_id);
                                             ui.add(egui::Image::new(img_url).fit_to_exact_size(Vec2::new(36.0, 18.0)).rounding(Rounding::same(3.0)));
                                             ui.add_space(4.0);
                                             ui.label(RichText::new(&g.name).font(FontId::proportional(12.0)).strong());
-                                            ui.label(RichText::new(format!("(AppID: {})", g.app_id)).font(FontId::proportional(10.5)).color(Color32::from_rgb(120, 140, 165)));
+                                            ui.label(RichText::new(format!("(AppID: {} · {:.1}h)", g.app_id, g.boosted_hours)).font(FontId::proportional(10.5)).color(Color32::from_rgb(120, 140, 165)));
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 if ui.button(RichText::new("✕ Remove").font(FontId::proportional(11.0)).color(Color32::from_rgb(255, 110, 110))).clicked() {
                                                     to_remove_idx = Some(idx);
                                                 }
+                                                let mut target_val = g.target_hours.unwrap_or(0.0);
+                                                let dv = egui::DragValue::new(&mut target_val)
+                                                    .range(0.0..=10000.0)
+                                                    .speed(0.5)
+                                                    .fixed_decimals(1)
+                                                    .suffix("h");
+                                                if ui.add(dv).on_hover_text("Target hours (0 = unlimited). Stops automatically when reached.").changed() {
+                                                    g.target_hours = if target_val <= 0.01 { None } else { Some(target_val) };
+                                                }
+                                                ui.label(RichText::new("Target:").font(FontId::proportional(10.5)).color(Color32::from_rgb(145, 165, 190)));
                                             });
                                         });
-                                        if idx + 1 < acc.games.len() {
+                                        if idx + 1 < games_len {
                                             ui.separator();
                                         }
                                     }
@@ -621,6 +633,8 @@ impl AccountsView {
                                 if acc.identity_secret.is_some() {
                                     ui.label(RichText::new("• 2FA Ready").font(FontId::proportional(10.5)).color(Color32::from_rgb(80, 200, 120)));
                                 }
+                                let health = assess_health(acc);
+                                ui.label(RichText::new(format!("• {}", health.label(strings.lang))).font(FontId::proportional(10.5)).color(health.color()));
                             });
                         });
 

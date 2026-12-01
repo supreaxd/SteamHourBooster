@@ -24,6 +24,7 @@ pub struct InventoryView {
     pub selected_asset_ids: HashSet<String>,
     pub sell_strategy: SellStrategy,
     filter: InvFilter,
+    pub game_filter: Option<String>,
 }
 
 impl InventoryView {
@@ -36,6 +37,7 @@ impl InventoryView {
             selected_asset_ids: HashSet::new(),
             sell_strategy: SellStrategy::Undercut,
             filter: InvFilter::Marketable,
+            game_filter: None,
         }
     }
 
@@ -139,6 +141,30 @@ impl InventoryView {
 
                 ui.checkbox(&mut self.marketable_only, RichText::new(strings.filter_marketable_only).font(FontId::proportional(11.5)));
 
+                ui.add_space(8.0);
+
+                // Game filter dropdown
+                let all_games: Vec<&str> = cached_all
+                    .iter()
+                    .map(|i| i.game_name.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                ui.label(RichText::new(strings.pick("Game:", "Oyun:", "Игра:")).font(FontId::proportional(11.5)));
+                egui::ComboBox::from_id_salt("inventory_game_filter")
+                    .width(150.0)
+                    .selected_text(self.game_filter.as_deref().unwrap_or(strings.pick("All Games", "Tüm Oyunlar", "Все игры")))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut self.game_filter, None, strings.pick("All Games", "Tüm Oyunlar", "Все игры")).clicked() {
+                            self.selected_asset_ids.clear();
+                        }
+                        for game in &all_games {
+                            if ui.selectable_value(&mut self.game_filter, Some(game.to_string()), *game).clicked() {
+                                self.selected_asset_ids.clear();
+                            }
+                        }
+                    });
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let refresh_label = if is_ref {
                         strings.pick("⏳ Fetching...", "⏳ Yükleniyor...", "⏳ Загрузка...")
@@ -177,6 +203,11 @@ impl InventoryView {
             .filter(|item| {
                 if self.marketable_only && !item.marketable {
                     return false;
+                }
+                if let Some(ref game) = self.game_filter {
+                    if item.game_name != *game {
+                        return false;
+                    }
                 }
                 match self.filter {
                     InvFilter::Marketable if !item.marketable => return false,

@@ -1,7 +1,27 @@
 use eframe::egui::{Color32, Context, Frame, Margin, Rounding, Stroke, Visuals};
 use crate::data::{CustomThemeColors, ThemeMode};
 
-/// Manages themes and color schemes including Transparent Acrylic & Liquid Glass refraction
+/// HyperGlass surface wash fractions (window/chrome wash, content wash) for `hg_surface` 0..=100,
+/// matching rustyfiles' HyperGlass model (0 = bare glass, 50 = balanced 18%/22%, 100 = dense 40%/45%).
+pub fn hyperglass_washes(surface: u8) -> (f32, f32) {
+    let ((w50, c50), (w100, c100)) = ((0.18_f32, 0.22_f32), (0.40_f32, 0.45_f32));
+    let v = f32::from(surface.min(100));
+    let lerp = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+    if v <= 50.0 {
+        let t = v / 50.0;
+        (lerp(0.0, w50, t), lerp(0.0, c50, t))
+    } else {
+        let t = (v - 50.0) / 50.0;
+        (lerp(w50, w100, t), lerp(c50, c100, t))
+    }
+}
+
+/// HyperGlass bar/floating wash fraction (`0.40 .. 0.70`) so bars and controls remain legible.
+pub fn hyperglass_bar_wash(surface: u8) -> f32 {
+    0.40 + 0.30 * f32::from(surface.min(100)) / 100.0
+}
+
+/// Manages themes and color schemes including HyperGlass optical refraction
 pub struct ThemeEngine;
 
 impl ThemeEngine {
@@ -9,33 +29,22 @@ impl ThemeEngine {
         let mut visuals = match mode {
             ThemeMode::Light => Visuals::light(),
             ThemeMode::Dark | ThemeMode::System => Visuals::dark(),
-            ThemeMode::Blur => {
+            ThemeMode::HyperGlass => {
                 let mut v = Visuals::dark();
-                let blur = colors.blur_level.clamp(0.0, 10.0);
-                let g = colors.glass_alpha as f32;
-                let a = (g * 0.25 + blur * 11.0).clamp(if blur <= 0.05 { 1.0 } else { 8.0 }, 210.0) as u8;
-                v.panel_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a);
-                v.window_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 220);
-                v.extreme_bg_color = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 120);
-                v
-            }
-            ThemeMode::LiquidGlass => {
-                let mut v = Visuals::dark();
-                let blur = colors.blur_level.clamp(0.0, 10.0);
-                let g = colors.glass_alpha as f32;
-                let panel_a = (g * 0.30 + blur * 1.2).clamp(if g < 5.0 { 2.0 } else { 8.0 }, 185.0) as u8;
+                let (_win_w, content_w) = hyperglass_washes(colors.hg_surface);
+                let panel_a = (content_w * 255.0).round().clamp(0.0, 220.0) as u8;
                 v.panel_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], panel_a);
                 v.window_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 220);
                 v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38));
                 v.extreme_bg_color = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 80);
-                v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 8);
-                v.widgets.noninteractive.bg_stroke = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
-                v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-                v.widgets.inactive.bg_stroke = Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-                v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
-                v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 62));
-                v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
-                v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 85));
+                v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+                v.widgets.noninteractive.bg_stroke = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+                v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                v.widgets.inactive.bg_stroke = Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30));
+                v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 30);
+                v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 68));
+                v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 44);
+                v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 90));
                 v
             }
         };
@@ -89,7 +98,7 @@ impl ThemeEngine {
         visuals.selection.bg_fill = accent_c32;
         visuals.selection.stroke = Stroke::new(1.0_f32, accent_c32);
 
-        let r = if mode == ThemeMode::LiquidGlass { 10.0 } else { 6.0 };
+        let r = if mode == ThemeMode::HyperGlass { 10.0 } else { 6.0 };
         visuals.widgets.noninteractive.rounding = Rounding::same(r);
         visuals.widgets.inactive.rounding = Rounding::same(r);
         visuals.widgets.hovered.rounding = Rounding::same(r);
@@ -103,31 +112,12 @@ impl ThemeEngine {
     /// Panel frame for Sidebar, TopBar, StatusBar, and CentralPanel
     pub fn panel_frame(mode: ThemeMode, colors: &CustomThemeColors, is_sidebar: bool) -> Frame {
         let (fill, stroke) = match mode {
-            ThemeMode::LiquidGlass => {
-                let blur = colors.blur_level.clamp(0.0, 10.0);
-                let g = colors.glass_alpha as f32;
-                if is_sidebar {
-                    // Shared subtle chrome fill for Sidebar, TopBar, and StatusBar
-                    let alpha = (g * 0.42 + blur * 1.5).clamp(if g < 5.0 { 4.0 } else { 10.0 }, 205.0) as u8;
-                    (
-                        Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], alpha),
-                        Stroke::NONE,
-                    )
-                } else {
-                    let alpha = (g * 0.22 + blur * 1.0).clamp(if g < 5.0 { 2.0 } else { 6.0 }, 175.0) as u8;
-                    (
-                        Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], alpha),
-                        Stroke::NONE,
-                    )
-                }
-            }
-            ThemeMode::Blur => {
-                let blur = colors.blur_level.clamp(0.0, 10.0);
-                let g = colors.glass_alpha as f32;
+            ThemeMode::HyperGlass => {
+                let (win_w, content_w) = hyperglass_washes(colors.hg_surface);
                 let alpha = if is_sidebar {
-                    (g * 0.50 + blur * 11.5).clamp(if g < 5.0 && blur <= 0.05 { 2.0 } else { 10.0 }, 225.0) as u8
+                    (win_w * 255.0).round().clamp(0.0, 220.0) as u8
                 } else {
-                    (g * 0.25 + blur * 11.0).clamp(if blur <= 0.05 { 1.0 } else { 4.0 }, 200.0) as u8
+                    (content_w * 255.0).round().clamp(0.0, 220.0) as u8
                 };
                 (
                     Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], alpha),
@@ -164,28 +154,17 @@ impl ThemeEngine {
         }
     }
 
-    /// Card frame with specular Liquid Glass edge refraction or crisp solid/acrylic backing
+    /// Card frame with specular HyperGlass edge refraction or crisp solid backing
     pub fn card_frame(mode: ThemeMode, colors: &CustomThemeColors) -> Frame {
         let (fill, stroke, rounding) = match mode {
-            ThemeMode::LiquidGlass => {
-                let blur = colors.blur_level.clamp(0.0, 10.0);
-                let g = colors.glass_alpha as f32;
-                let a = (g * 0.32 + blur * 1.2).clamp(if g < 5.0 { 8.0 } else { 14.0 }, 190.0) as u8;
+            ThemeMode::HyperGlass => {
+                let (_, content_w) = hyperglass_washes(colors.hg_surface);
+                let a = (content_w * 255.0 * 1.05).round().clamp(4.0, 210.0) as u8;
                 (
                     Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a),
                     // Subtle whispered glass border matching dark translucent reference (never thick white wireframes)
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
                     Rounding::same(14.0),
-                )
-            }
-            ThemeMode::Blur => {
-                let blur = colors.blur_level.clamp(0.0, 10.0);
-                let g = colors.glass_alpha as f32;
-                let a = (g * 0.38 + blur * 11.5).clamp(12.0, 215.0) as u8;
-                (
-                    Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a),
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
-                    Rounding::same(10.0),
                 )
             }
             ThemeMode::Light => (
@@ -231,19 +210,13 @@ impl ThemeEngine {
     /// Floating bottom bar frame for inventory bulk selling
     pub fn floating_bar_frame(mode: ThemeMode, colors: &CustomThemeColors) -> Frame {
         let (fill, stroke_color) = match mode {
-            ThemeMode::LiquidGlass => (
-                Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 65),
-                Color32::from_rgba_unmultiplied(235, 245, 255, 130),
-            ),
-            ThemeMode::Blur => (
-                Color32::from_rgba_unmultiplied(
-                    colors.surface[0].saturating_add(5),
-                    colors.surface[1].saturating_add(5),
-                    colors.surface[2].saturating_add(8),
-                    155,
-                ),
-                Color32::from_rgb(colors.accent[0], colors.accent[1], colors.accent[2]),
-            ),
+            ThemeMode::HyperGlass => {
+                let a = (hyperglass_bar_wash(colors.hg_surface) * 255.0).round().clamp(75.0, 220.0) as u8;
+                (
+                    Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a),
+                    Color32::from_rgba_unmultiplied(235, 245, 255, 130),
+                )
+            }
             ThemeMode::Light => (
                 Color32::from_rgb(238, 242, 248),
                 Color32::from_rgb(colors.accent[0], colors.accent[1], colors.accent[2]),
@@ -518,7 +491,7 @@ unsafe fn set_win_composition_accent(hwnd: isize, accent_state: u32, color: Opti
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn set_win11_rounded_corners(hwnd: isize) {
+pub unsafe fn set_win11_rounded_corners(hwnd: isize) {
     use std::ffi::c_void;
     extern "system" {
         fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
@@ -551,9 +524,9 @@ pub fn apply_platform_vibrancy(window: &impl raw_window_handle::HasWindowHandle,
     }
 
     match mode {
-        ThemeMode::LiquidGlass => {
-            // Liquid Glass uses DesktopBackdrop smooth variable-sigma blur when blur_level > 0,
-            // and pure sharp DWM transparency when blur_level == 0 (never Win11's abrupt 35px jump!)
+        ThemeMode::HyperGlass => {
+            // HyperGlass uses DesktopBackdrop optical frost/tint/refraction/saturation compositor
+            // cleanly without DWM's abrupt Acrylic jump.
             if let Some(hwnd) = hwnd_opt {
                 unsafe {
                     set_win_composition_accent(hwnd, 0, None);
@@ -562,44 +535,6 @@ pub fn apply_platform_vibrancy(window: &impl raw_window_handle::HasWindowHandle,
             let _ = window_vibrancy::clear_blur(window);
             let _ = window_vibrancy::clear_mica(window);
             let _ = window_vibrancy::clear_acrylic(window);
-        }
-        ThemeMode::Blur => {
-            let blur = colors.blur_level.clamp(0.0, 10.0);
-            if blur <= 0.05 {
-                if let Some(hwnd) = hwnd_opt {
-                    unsafe {
-                        set_win_composition_accent(hwnd, 0, None);
-                    }
-                }
-                let _ = window_vibrancy::clear_blur(window);
-                let _ = window_vibrancy::clear_mica(window);
-                let _ = window_vibrancy::clear_acrylic(window);
-            } else if blur < 7.0 {
-                let _ = window_vibrancy::clear_mica(window);
-                let _ = window_vibrancy::clear_acrylic(window);
-                let t = (blur / 6.9).clamp(0.0, 1.0);
-                let a = (2.0 + t * 150.0).max(colors.glass_alpha as f32 * 0.35).clamp(2.0, 210.0) as u8;
-                if let Some(hwnd) = hwnd_opt {
-                    unsafe {
-                        set_win_composition_accent(hwnd, 4, Some((colors.surface[0], colors.surface[1], colors.surface[2], a)));
-                    }
-                } else {
-                    let _ = window_vibrancy::apply_acrylic(window, Some((colors.surface[0], colors.surface[1], colors.surface[2], a)));
-                }
-            } else {
-                if let Some(hwnd) = hwnd_opt {
-                    unsafe {
-                        set_win_composition_accent(hwnd, 0, None);
-                    }
-                }
-                let _ = window_vibrancy::clear_mica(window);
-                let t = ((blur - 7.0) / 3.0).clamp(0.0, 1.0);
-                let a = (120.0 + t * 105.0).max(colors.glass_alpha as f32 * 0.6).clamp(120.0, 235.0) as u8;
-                let color = Some((colors.surface[0], colors.surface[1], colors.surface[2], a));
-                if window_vibrancy::apply_acrylic(window, color).is_err() {
-                    let _ = window_vibrancy::apply_mica(window, Some(true));
-                }
-            }
         }
         _ => {
             if let Some(hwnd) = hwnd_opt {
@@ -619,6 +554,106 @@ pub fn apply_platform_vibrancy(_window: &impl raw_window_handle::HasWindowHandle
 
 #[cfg(target_os = "windows")]
 static ORIG_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+static GLASS_HOST_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+static GLASS_HOST_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static GLASS_HOST_SYNCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+pub fn set_glass_host_sync(glass_hwnd: isize, active: bool) {
+    GLASS_HOST_HWND.store(glass_hwnd, std::sync::atomic::Ordering::Release);
+    GLASS_HOST_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_glass_host_now(main_hwnd: isize) {
+    use std::sync::atomic::Ordering;
+    if main_hwnd == 0 {
+        return;
+    }
+    let gh = GLASS_HOST_HWND.load(Ordering::Acquire);
+    if gh == 0 {
+        return;
+    }
+    if GLASS_HOST_SYNCING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    #[repr(C)]
+    struct WinPt {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+        fn GetWindowRect(hwnd: isize, rect: *mut WinRect) -> i32;
+        fn GetClientRect(hwnd: isize, rect: *mut WinRect) -> i32;
+        fn ClientToScreen(hwnd: isize, pt: *mut WinPt) -> i32;
+        fn SetWindowPos(hwnd: isize, insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    const GW_HWNDNEXT: u32 = 2;
+    const SW_HIDE: i32 = 0;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    unsafe {
+        if IsWindow(gh) != 0 {
+            let active = GLASS_HOST_ACTIVE.load(Ordering::Acquire);
+            if !active || IsWindowVisible(main_hwnd) == 0 || IsIconic(main_hwnd) != 0 {
+                if IsWindowVisible(gh) != 0 {
+                    ShowWindow(gh, SW_HIDE);
+                }
+            } else {
+                let mut rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 };
+                let mut pt = WinPt { x: 0, y: 0 };
+                if GetClientRect(main_hwnd, &mut rc) != 0 && ClientToScreen(main_hwnd, &mut pt) != 0 {
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+                    let mut grc = WinRect { left: 0, top: 0, right: 0, bottom: 0 };
+                    let already_ok = IsWindowVisible(gh) != 0
+                        && GetWindow(main_hwnd, GW_HWNDNEXT) == gh
+                        && GetWindowRect(gh, &mut grc) != 0
+                        && grc.left == pt.x
+                        && grc.top == pt.y
+                        && (grc.right - grc.left) == w
+                        && (grc.bottom - grc.top) == h;
+                    if !already_ok {
+                        SetWindowPos(
+                            gh,
+                            main_hwnd,
+                            pt.x,
+                            pt.y,
+                            w,
+                            h,
+                            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    GLASS_HOST_SYNCING.store(false, Ordering::Release);
+}
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
@@ -658,6 +693,15 @@ unsafe extern "system" fn borderless_resize_wndproc(
     let orig = ORIG_WNDPROC.load(std::sync::atomic::Ordering::Acquire);
     let orig_fn: *const c_void = orig as *const c_void;
     let res = CallWindowProcW(orig_fn, hwnd, msg, wparam, lparam);
+
+    const WM_MOVE: u32 = 0x0003;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_SHOWWINDOW: u32 = 0x0018;
+    const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+    if matches!(msg, WM_MOVE | WM_SIZE | WM_ACTIVATE | WM_SHOWWINDOW | WM_WINDOWPOSCHANGED) {
+        sync_glass_host_now(hwnd);
+    }
 
     if msg == WM_NCHITTEST && res == HTCLIENT && IsZoomed(hwnd) == 0 {
         let mut wr = HitRect { left: 0, top: 0, right: 0, bottom: 0 };

@@ -2,14 +2,9 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Response, RichText, Roundi
 use crate::data::{CustomThemeColors, ThemeMode};
 
 pub fn surface_panel_fill(mode: ThemeMode, colors: &CustomThemeColors, alpha_boost: u8) -> Color32 {
+    let _ = alpha_boost;
     match mode {
         ThemeMode::Light => Color32::from_rgb(245, 247, 250),
-        ThemeMode::Blur => Color32::from_rgba_unmultiplied(
-            colors.surface[0],
-            colors.surface[1],
-            colors.surface[2],
-            colors.glass_alpha.saturating_add(alpha_boost),
-        ),
         _ => Color32::from_rgb(
             colors.surface[0].saturating_add(6),
             colors.surface[1].saturating_add(8),
@@ -21,7 +16,6 @@ pub fn surface_panel_fill(mode: ThemeMode, colors: &CustomThemeColors, alpha_boo
 pub fn glass_stroke(mode: ThemeMode) -> Stroke {
     match mode {
         ThemeMode::Light => Stroke::new(1.0_f32, Color32::from_rgb(215, 222, 232)),
-        ThemeMode::Blur => Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
         _ => Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
     }
 }

@@ -14,7 +14,7 @@ pub enum NavTab {
     TradeBalance,
     Accounts,
     Logs,
-    Telegram,
+    Bot,
     Settings,
 }
 
@@ -46,6 +46,10 @@ impl Sidebar {
         let accent = Color32::from_rgb(colors.accent[0], colors.accent[1], colors.accent[2]);
         let text_color = Color32::from_rgb(colors.text[0], colors.text[1], colors.text[2]);
         let muted = muted_text(*theme_mode);
+        let sidebar_clip = ui.clip_rect();
+        if *theme_mode == ThemeMode::HyperGlass {
+            crate::ui::backdrop::clear_sidebar_lens_report(ui.ctx());
+        }
 
         let mut active_accounts = 0usize;
         let mut total_drops_left = 0u32;
@@ -95,7 +99,12 @@ impl Sidebar {
 
             for (tab, label, icon) in main_tabs {
                 let is_active = *current_tab == tab;
-                if draw_prism_nav_item(ui, icon, None, label, None, is_active, *theme_mode, accent, text_color).clicked() {
+                let resp = draw_prism_nav_item(ui, icon, None, label, None, is_active, *theme_mode, accent, text_color);
+                if is_active && *theme_mode == ThemeMode::HyperGlass {
+                    let item_rect = resp.rect.translate(Vec2::new(5.0, 0.0));
+                    crate::ui::backdrop::report_sidebar_lens(ui.ctx(), 100 + tab as u64, item_rect, sidebar_clip);
+                }
+                if resp.clicked() {
                     *current_tab = tab;
                 }
                 ui.add_space(2.0);
@@ -186,7 +195,7 @@ impl Sidebar {
                                 AccountStatus::Idle => format!("● {}", strings.status_idle),
                             };
                             let is_acc_active = *current_tab == NavTab::Accounts && selected_account_id == Some(a.id);
-                            if draw_prism_nav_item(
+                            let acc_resp = draw_prism_nav_item(
                                 ui,
                                 "",
                                 Some(dot_color),
@@ -197,9 +206,12 @@ impl Sidebar {
                                 accent,
                                 text_color,
                             )
-                            .on_hover_text(status_tip)
-                            .clicked()
-                            {
+                            .on_hover_text(status_tip);
+                            if is_acc_active && *theme_mode == ThemeMode::HyperGlass {
+                                let item_rect = acc_resp.rect.translate(Vec2::new(5.0, 0.0));
+                                crate::ui::backdrop::report_sidebar_lens(ui.ctx(), 10_000 + a.id, item_rect, sidebar_clip);
+                            }
+                            if acc_resp.clicked() {
                                 action = SidebarAction::SelectAccount(a.id);
                             }
                             ui.add_space(1.0);
@@ -224,11 +236,16 @@ impl Sidebar {
 
             let tool_tabs = [
                 (NavTab::Logs, strings.tab_logs, "☰"),
-                (NavTab::Telegram, strings.tab_telegram, "✈"),
+                (NavTab::Bot, strings.tab_bot, "✈"),
             ];
             for (tab, label, icon) in tool_tabs {
                 let is_active = *current_tab == tab;
-                if draw_prism_nav_item(ui, icon, None, label, None, is_active, *theme_mode, accent, text_color).clicked() {
+                let resp = draw_prism_nav_item(ui, icon, None, label, None, is_active, *theme_mode, accent, text_color);
+                if is_active && *theme_mode == ThemeMode::HyperGlass {
+                    let item_rect = resp.rect.translate(Vec2::new(5.0, 0.0));
+                    crate::ui::backdrop::report_sidebar_lens(ui.ctx(), 100 + tab as u64, item_rect, sidebar_clip);
+                }
+                if resp.clicked() {
                     *current_tab = tab;
                 }
                 ui.add_space(2.0);
@@ -282,8 +299,7 @@ impl Sidebar {
                             let theme_icon = match *theme_mode {
                                 ThemeMode::Dark => "🌙",
                                 ThemeMode::Light => "☀",
-                                ThemeMode::Blur => "🌫",
-                                ThemeMode::LiquidGlass => "💎",
+                                ThemeMode::HyperGlass => "✨",
                                 ThemeMode::System => "💻",
                             };
                             if ui
@@ -292,9 +308,8 @@ impl Sidebar {
                                 .clicked()
                             {
                                 *theme_mode = match *theme_mode {
-                                    ThemeMode::Dark => ThemeMode::Blur,
-                                    ThemeMode::Blur => ThemeMode::LiquidGlass,
-                                    ThemeMode::LiquidGlass => ThemeMode::Light,
+                                    ThemeMode::Dark => ThemeMode::HyperGlass,
+                                    ThemeMode::HyperGlass => ThemeMode::Light,
                                     ThemeMode::Light => ThemeMode::Dark,
                                     ThemeMode::System => ThemeMode::Dark,
                                 };
@@ -307,7 +322,7 @@ impl Sidebar {
                 ui.add_space(26.0);
 
                 // Live Boosting / Card Drops Summary Box (narrower, shifted 10px up & 5px left, high contrast)
-                let card_stroke = if *theme_mode == ThemeMode::LiquidGlass {
+                let card_stroke = if *theme_mode == ThemeMode::HyperGlass {
                     Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38))
                 } else if *theme_mode == ThemeMode::Light {
                     Stroke::new(1.0_f32, Color32::from_rgb(200, 210, 224))
@@ -316,8 +331,8 @@ impl Sidebar {
                 };
                 let card_fill = if *theme_mode == ThemeMode::Light {
                     Color32::from_rgb(232, 238, 246)
-                } else if matches!(*theme_mode, ThemeMode::LiquidGlass | ThemeMode::Blur) {
-                    let a = (colors.glass_alpha as f32 * 0.42 + colors.blur_level.clamp(0.0, 10.0) * 1.5).clamp(14.0, 195.0) as u8;
+                } else if *theme_mode == ThemeMode::HyperGlass {
+                    let a = (crate::ui::theme::hyperglass_bar_wash(colors.hg_surface) * 255.0 * 0.55).round().clamp(16.0, 200.0) as u8;
                     Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a)
                 } else {
                     Color32::from_rgba_unmultiplied(18, 22, 34, 90)
@@ -335,7 +350,7 @@ impl Sidebar {
 
                 ui.horizontal(|ui| {
                     ui.add_space(5.0);
-                    let box_resp = egui::Frame::none()
+                    let _box_resp = egui::Frame::none()
                         .fill(card_fill)
                         .stroke(card_stroke)
                         .rounding(Rounding::same(12.0))
@@ -369,8 +384,8 @@ impl Sidebar {
                             };
                             prism_progress_bar(ui, frac, ui.available_width(), 4.0, accent);
                         });
-                    if *theme_mode == ThemeMode::LiquidGlass {
-                        crate::ui::theme::ThemeEngine::paint_liquid_refraction(ui.painter(), box_resp.response.rect, 12.0);
+                    if *theme_mode == ThemeMode::HyperGlass {
+                        crate::ui::theme::ThemeEngine::paint_liquid_refraction(ui.painter(), _box_resp.response.rect, 12.0);
                     }
                 });
             });
@@ -400,15 +415,17 @@ fn draw_prism_nav_item(
         let is_light = theme_mode == ThemeMode::Light;
 
         if is_active {
-            ui.painter().rect_filled(
-                rect,
-                Rounding::same(8.0),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if is_light { 34 } else { 42 }),
-            );
+            let fill = if theme_mode == ThemeMode::HyperGlass {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 18)
+            } else {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if is_light { 34 } else { 42 })
+            };
+            let stroke_alpha = if theme_mode == ThemeMode::HyperGlass { 75 } else { 140 };
+            ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
             ui.painter().rect_stroke(
                 rect,
                 Rounding::same(8.0),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), stroke_alpha)),
             );
         } else if is_hovered {
             let hover_fill = if is_light {

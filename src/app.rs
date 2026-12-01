@@ -17,7 +17,7 @@ use crate::ui::modals::ModalManager;
 use crate::ui::settings::SettingsView;
 use crate::ui::sidebar::{NavTab, Sidebar, SidebarAction};
 use crate::ui::statusbar::StatusBar;
-use crate::ui::telegram::TelegramView;
+use crate::ui::telegram::BotView;
 use crate::ui::theme::{apply_platform_vibrancy, ThemeEngine};
 use crate::ui::topbar::{TopBar, TopBarAction};
 use crate::ui::trade_balance::TradeBalanceView;
@@ -46,7 +46,7 @@ pub struct SteamBoosterApp {
     inventory_view: InventoryView,
     trade_balance_view: TradeBalanceView,
     accounts_view: AccountsView,
-    telegram_view: TelegramView,
+    telegram_view: BotView,
     settings_view: SettingsView,
     global_search: String,
 
@@ -61,18 +61,23 @@ pub struct SteamBoosterApp {
 
     // State Tracking
     last_theme_mode: Option<ThemeMode>,
-    last_glass_alpha: u8,
-    last_blur_key: i32,
+    theme_transition_alpha: f32,
+    theme_transition_start: Instant,
+    last_hg_params: [u8; 6],
     last_surface_rgb: [u8; 3],
     last_text_rgb: [u8; 3],
     last_accent_rgb: [u8; 3],
     resize_hook_installed: bool,
     last_auto_switch_check: Instant,
+    last_ram_cleanup: Instant,
+    was_minimized: bool,
+    start_minimized_countdown: u8,
     sidebar_accounts_expanded: bool,
+    window_shown: bool,
 }
 
 impl SteamBoosterApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         let config = AppConfig::load();
         let next_id = config.accounts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
         let runtime_accounts: Vec<Arc<Mutex<Account>>> = config
@@ -86,6 +91,26 @@ impl SteamBoosterApp {
         crate::telegram::register_accounts_for_bot(runtime_accounts.clone());
         crate::telegram::init_telegram_bot();
         crate::ping::init_ping_monitor();
+
+        // Initialize Discord webhook notifier
+        let settings = &config.settings;
+        crate::discord::init_discord_notifier(
+            settings.discord_webhook_url.clone(),
+            settings.discord_notify_cards,
+            settings.discord_notify_errors,
+            settings.discord_notify_status,
+        );
+
+        // Register Win32 HWND immediately so tray restore works even when started hidden
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::HasWindowHandle;
+            if let Ok(h) = cc.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw() {
+                    crate::tray::register_window_hwnd(w.hwnd.get() as isize);
+                }
+            }
+        }
 
         // Initialize System Tray
         let mut tray_mgr = crate::tray::TrayManager::new(&cc.egui_ctx);
@@ -130,21 +155,26 @@ impl SteamBoosterApp {
             inventory_view: InventoryView::new(),
             trade_balance_view: TradeBalanceView::new(),
             accounts_view: AccountsView::new(),
-            telegram_view: TelegramView::new(),
+            telegram_view: BotView::new(),
             settings_view: SettingsView::new(),
             global_search: String::new(),
             tray_mgr,
             updater,
             backdrop: DesktopBackdrop::new(),
             last_theme_mode: None,
-            last_glass_alpha: 0,
-            last_blur_key: -1,
+            theme_transition_alpha: 1.0,
+            theme_transition_start: Instant::now(),
+            last_hg_params: [0; 6],
             last_surface_rgb: [0, 0, 0],
             last_text_rgb: [0, 0, 0],
             last_accent_rgb: [0, 0, 0],
             resize_hook_installed: false,
             last_auto_switch_check: Instant::now(),
+            last_ram_cleanup: Instant::now(),
+            was_minimized: false,
+            start_minimized_countdown: if start_minimized { 2 } else { 0 },
             sidebar_accounts_expanded: true,
+            window_shown: false,
         }
     }
 
@@ -156,6 +186,17 @@ impl SteamBoosterApp {
             if let Some(acc) = self.config.accounts.iter_mut().find(|a| a.id == rt.id) {
                 acc.status = rt.status.clone();
                 acc.hours_boosted = rt.hours_boosted;
+                if acc.games.len() != rt.games.len() {
+                    acc.games = rt.games.clone();
+                    save_needed = true;
+                } else {
+                    for (cg, rg) in acc.games.iter_mut().zip(rt.games.iter()) {
+                        if (cg.boosted_hours - rg.boosted_hours).abs() >= 0.05 {
+                            cg.boosted_hours = rg.boosted_hours;
+                            save_needed = true;
+                        }
+                    }
+                }
                 if acc.steam_id != rt.steam_id && rt.steam_id != 0 {
                     acc.steam_id = rt.steam_id;
                     save_needed = true;
@@ -375,7 +416,7 @@ impl SteamBoosterApp {
 
 impl eframe::App for SteamBoosterApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if matches!(self.config.settings.theme_mode, ThemeMode::Blur | ThemeMode::LiquidGlass) {
+        if self.config.settings.theme_mode == ThemeMode::HyperGlass {
             [0.0, 0.0, 0.0, 0.0]
         } else {
             let s = self.config.settings.custom_colors.surface;
@@ -396,6 +437,11 @@ impl eframe::App for SteamBoosterApp {
         let hwnd_opt: Option<isize> = None;
 
         #[cfg(target_os = "windows")]
+        if let Some(hwnd) = hwnd_opt {
+            crate::tray::register_window_hwnd(hwnd);
+        }
+
+        #[cfg(target_os = "windows")]
         if !self.resize_hook_installed {
             if let Some(hwnd) = hwnd_opt {
                 crate::ui::theme::install_borderless_resize_subclass(hwnd);
@@ -403,19 +449,109 @@ impl eframe::App for SteamBoosterApp {
             }
         }
 
-        // Apply theme & platform vibrancy ONLY when theme settings actually change (huge perf win)
-        let blur_key = (self.config.settings.custom_colors.blur_level.clamp(0.0, 10.0) * 10.0).round() as i32;
-        if self.last_theme_mode != Some(self.config.settings.theme_mode)
-            || self.last_glass_alpha != self.config.settings.custom_colors.glass_alpha
-            || self.last_blur_key != blur_key
-            || self.last_surface_rgb != self.config.settings.custom_colors.surface
-            || self.last_text_rgb != self.config.settings.custom_colors.text
-            || self.last_accent_rgb != self.config.settings.custom_colors.accent
-        {
+        // Handle startup minimized after eframe's frame-0 post_rendering() forced show,
+        // or ensure window is visible/focused on normal launch.
+        if self.start_minimized_countdown == 2 {
+            self.start_minimized_countdown = 1;
+            self.window_shown = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.request_repaint();
+        } else if self.start_minimized_countdown == 1 {
+            self.start_minimized_countdown = 0;
+            if self.config.settings.minimize_to_tray {
+                crate::tray::hide_app_window_to_tray();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                crate::tray::minimize_app_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            if self.config.settings.auto_ram_cleanup {
+                let _ = crate::memory::optimize_memory_now();
+                self.last_ram_cleanup = Instant::now();
+            }
+        } else if !self.window_shown {
+            crate::tray::restore_and_focus_app_window();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.window_shown = true;
+        }
+
+        // Klavye kısayolları
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
+            self.config.save();
+            logger::log_info("Ayarlar kaydedildi (Ctrl+S).");
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q)) {
+            if self.config.settings.minimize_to_tray {
+                crate::tray::hide_app_window_to_tray();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            logger::log_info("Klavye kısayolları: Ctrl+S = Ayarları Kaydet, Ctrl+Q = Tray'e Küçült/Kapat, F1 = Bu İleti");
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::R)) {
+            logger::log_info("Manuel yenileme tetiklendi (Ctrl+R).");
+            ctx.request_repaint();
+        }
+
+        // Sekme geçiş kısayolları (Ctrl+1..Ctrl+6)
+        if self.config.settings.keyboard_shortcuts_enabled {
+            let tab_keys = [
+                (egui::Key::Num1, NavTab::Dashboard, "1"),
+                (egui::Key::Num2, NavTab::ActiveDrops, "2"),
+                (egui::Key::Num3, NavTab::Inventory, "3"),
+                (egui::Key::Num4, NavTab::TradeBalance, "4"),
+                (egui::Key::Num5, NavTab::Accounts, "5"),
+                (egui::Key::Num6, NavTab::Settings, "6"),
+                (egui::Key::Num7, NavTab::Bot, "7"),
+                (egui::Key::Num8, NavTab::Logs, "8"),
+            ];
+            for (key, tab, key_name) in tab_keys {
+                if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(key)) {
+                    self.active_tab = tab;
+                    logger::log_info(&format!("Sekme değiştirildi: {:?} (Ctrl+{})", tab, key_name));
+                    break;
+                }
+            }
+        }
+
+        let c = &self.config.settings.custom_colors;
+        let hg_params = [
+            c.hg_frost,
+            c.hg_tint,
+            c.hg_refraction,
+            c.hg_saturation,
+            c.hg_surface,
+            c.hg_freeze_behind as u8,
+        ];
+        let theme_changed = self.last_theme_mode != Some(self.config.settings.theme_mode)
+            || self.last_hg_params != hg_params
+            || self.last_surface_rgb != c.surface
+            || self.last_text_rgb != c.text
+            || self.last_accent_rgb != c.accent;
+
+        if theme_changed {
+            self.theme_transition_alpha = 0.0;
+            self.theme_transition_start = Instant::now();
+        }
+
+        // Fade animation: interpolate over 350ms
+        if self.theme_transition_alpha < 1.0 {
+            let elapsed = self.theme_transition_start.elapsed().as_secs_f32();
+            self.theme_transition_alpha = (elapsed / 0.35).clamp(0.0, 1.0);
+            if self.theme_transition_alpha < 1.0 {
+                ctx.request_repaint();
+            }
+        }
+
+        if theme_changed || self.theme_transition_alpha < 1.0 {
             ThemeEngine::apply_theme(ctx, self.config.settings.theme_mode, &self.config.settings.custom_colors);
             self.last_theme_mode = Some(self.config.settings.theme_mode);
-            self.last_glass_alpha = self.config.settings.custom_colors.glass_alpha;
-            self.last_blur_key = blur_key;
+            self.last_hg_params = hg_params;
             self.last_surface_rgb = self.config.settings.custom_colors.surface;
             self.last_text_rgb = self.config.settings.custom_colors.text;
             self.last_accent_rgb = self.config.settings.custom_colors.accent;
@@ -426,9 +562,28 @@ impl eframe::App for SteamBoosterApp {
         // Apply UI scale factor
         ctx.set_pixels_per_point(self.config.settings.ui_scale.clamp(0.8, 2.0));
 
-        // Draw continuous variable-blur Liquid Glass backdrop before panels
-        if self.config.settings.theme_mode == ThemeMode::LiquidGlass {
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+
+        // Drive the real DirectComposition / D3D11 HyperGlass engine behind the transparent UI
+        if self.config.settings.theme_mode == ThemeMode::HyperGlass && self.window_shown && !is_minimized {
             self.backdrop.draw(ctx, hwnd_opt, &self.config.settings.custom_colors);
+        } else {
+            self.backdrop.release();
+        }
+
+        if is_minimized && !self.was_minimized {
+            self.was_minimized = true;
+            if self.config.settings.auto_ram_cleanup {
+                let _ = crate::memory::optimize_memory_now();
+                self.last_ram_cleanup = Instant::now();
+            }
+        } else if !is_minimized {
+            self.was_minimized = false;
+        }
+
+        if self.config.settings.auto_ram_cleanup && self.last_ram_cleanup.elapsed() >= Duration::from_secs(300) {
+            let _ = crate::memory::optimize_memory_now();
+            self.last_ram_cleanup = Instant::now();
         }
 
         // Fallback 8-direction resize edges (non-Windows or backup); skip TopBar button area
@@ -479,7 +634,11 @@ impl eframe::App for SteamBoosterApp {
         self.sync_from_runtime();
         self.check_auto_switch_drops();
 
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if is_minimized {
+            ctx.request_repaint_after(Duration::from_millis(1500));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
         // Poll System Tray actions
         if let Some(tray) = &mut self.tray_mgr {
@@ -487,7 +646,11 @@ impl eframe::App for SteamBoosterApp {
             while let Some(action) = tray.poll_events() {
                 match action {
                     crate::tray::TrayAction::OpenWindow => {
+                        self.start_minimized_countdown = 0;
+                        self.window_shown = true;
+                        crate::tray::restore_and_focus_app_window();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     crate::tray::TrayAction::StartAll => {
@@ -512,17 +675,30 @@ impl eframe::App for SteamBoosterApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.config.settings.minimize_to_tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                crate::tray::hide_app_window_to_tray();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.backdrop.release();
+                if self.config.settings.auto_ram_cleanup {
+                    let _ = crate::memory::optimize_memory_now();
+                    self.last_ram_cleanup = Instant::now();
+                }
             }
         }
 
         // ─── 1. TOP TOOLBAR (~53px incl. +5px outer frame clearance) ───
         let prev_settings_json = serde_json::to_string(&self.config.settings).ok();
 
+        let compact = self.config.settings.compact_mode;
+        let top_height = if compact { 40.0 } else { 54.0 };
+        let bottom_height = if compact { 26.0 } else { 34.0 };
+        let sidebar_width = if compact { 180.0 } else { 241.0 };
+        let central_margin_left = if compact { 4.0 } else { 6.0 };
+        let central_margin_right = if compact { 8.0 } else { 11.0 };
+
         let mut top_frame = ThemeEngine::panel_frame(self.config.settings.theme_mode, &self.config.settings.custom_colors, true);
-        top_frame.inner_margin = egui::Margin { left: 11.0, right: 11.0, top: 11.0, bottom: 5.0 };
+        top_frame.inner_margin = egui::Margin { left: 8.0, right: 8.0, top: 6.0, bottom: 3.0 };
         let _top_resp = egui::TopBottomPanel::top("top_toolbar")
-            .exact_height(54.0)
+            .exact_height(top_height)
             .show_separator_line(false)
             .frame(top_frame)
             .show(ctx, |ui| {
@@ -574,9 +750,9 @@ impl eframe::App for SteamBoosterApp {
 
         // ─── 1b. BOTTOM STATUS BAR (~34px incl. +5px outer frame clearance) ───
         let mut bottom_frame = ThemeEngine::panel_frame(self.config.settings.theme_mode, &self.config.settings.custom_colors, true);
-        bottom_frame.inner_margin = egui::Margin { left: 11.0, right: 11.0, top: 4.0, bottom: 11.0 };
+        bottom_frame.inner_margin = egui::Margin { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 };
         let _bottom_resp = egui::TopBottomPanel::bottom("bottom_status_bar")
-            .exact_height(34.0)
+            .exact_height(bottom_height)
             .show_separator_line(false)
             .frame(bottom_frame)
             .show(ctx, |ui| {
@@ -592,9 +768,9 @@ impl eframe::App for SteamBoosterApp {
 
         // ─── 2. LEFT SIDEBAR (~241px width incl. +5px left clearance) ───
         let mut sidebar_frame = ThemeEngine::panel_frame(self.config.settings.theme_mode, &self.config.settings.custom_colors, true);
-        sidebar_frame.inner_margin = egui::Margin { left: 11.0, right: 6.0, top: 6.0, bottom: 6.0 };
+        sidebar_frame.inner_margin = egui::Margin { left: 8.0, right: 6.0, top: 4.0, bottom: 4.0 };
         let _sidebar_resp = egui::SidePanel::left("left_sidebar")
-            .exact_width(241.0)
+            .exact_width(sidebar_width)
             .resizable(false)
             .show_separator_line(false)
             .frame(sidebar_frame)
@@ -632,10 +808,17 @@ impl eframe::App for SteamBoosterApp {
                         self.active_tab = NavTab::Accounts;
                     }
                     SidebarAction::ThemeToggled => {
+                        let c = &self.config.settings.custom_colors;
                         self.last_theme_mode = Some(self.config.settings.theme_mode);
-                        self.last_glass_alpha = self.config.settings.custom_colors.glass_alpha;
-                        self.last_blur_key = (self.config.settings.custom_colors.blur_level.clamp(0.0, 10.0) * 10.0).round() as i32;
-                        self.last_surface_rgb = self.config.settings.custom_colors.surface;
+                        self.last_hg_params = [
+                            c.hg_frost,
+                            c.hg_tint,
+                            c.hg_refraction,
+                            c.hg_saturation,
+                            c.hg_surface,
+                            c.hg_freeze_behind as u8,
+                        ];
+                        self.last_surface_rgb = c.surface;
                         #[cfg(target_os = "windows")]
                         apply_platform_vibrancy(frame, self.config.settings.theme_mode, &self.config.settings.custom_colors);
                     }
@@ -647,7 +830,7 @@ impl eframe::App for SteamBoosterApp {
         let mut trade_save_needed = false;
 
         let mut central_frame = ThemeEngine::panel_frame(self.config.settings.theme_mode, &self.config.settings.custom_colors, false);
-        central_frame.inner_margin = egui::Margin { left: 6.0, right: 11.0, top: 6.0, bottom: 6.0 };
+        central_frame.inner_margin = egui::Margin { left: central_margin_left, right: central_margin_right, top: 4.0, bottom: 4.0 };
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ctx, |ui| {
@@ -722,7 +905,7 @@ impl eframe::App for SteamBoosterApp {
                         self.config.save();
                     }
                 }
-                NavTab::Telegram => {
+                NavTab::Bot => {
                     self.telegram_view.draw(
                         ui,
                         &mut self.config.settings,
@@ -823,19 +1006,10 @@ impl eframe::App for SteamBoosterApp {
 
         // Steam QR Auth Modal
         self.draw_qr_modal(ctx, &strings);
-
-        // Subtle Liquid Glass outer edge sheen only (no stark white box borders)
-        if self.config.settings.theme_mode == ThemeMode::LiquidGlass {
-            let rim_painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("liquid_glass_outer_rim"),
-            ));
-            let sr = ctx.screen_rect().shrink(0.5);
-            ThemeEngine::paint_window_glass_shimmer(&rim_painter, sr);
-        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.backdrop.release();
         for arc in &self.runtime_accounts {
             let id = arc_id(arc);
             steam::stop_boost(id, arc.clone());

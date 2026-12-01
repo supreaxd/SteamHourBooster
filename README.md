@@ -1,21 +1,19 @@
-# ⚡ SupBooster v1.4.0 (SteamHourBooster)
+# ⚡ SupBooster v1.5.0 (Major Update — SteamHourBooster)
 
 > **Languages / Diller / Языки:** **English (Main)** · [🇹🇷 Türkçe](README.tr.md) · [🇷🇺 Русский](README.ru.md)
 
-A lightweight, feature-rich multi-account Steam hour booster, trading card idle manager, inventory seller, and trade consolidator with a modern **Live Liquid Glass** desktop interface built in **100% Rust** (`eframe` / `egui`, `window-vibrancy`, `steam-vent`).
+A lightweight, feature-rich multi-account Steam hour booster, trading card idle manager, inventory seller, trade consolidator, and GPU HyperGlass desktop app built in **100% Rust** (`eframe` / `egui`, `D3D11` / `DirectComposition`, `steam-vent`).
 
 ---
 
-## ✨ Key Features (v1.4.0)
+## ✨ Key Features (v1.5.0 — System & UI Major Update)
 
-- **Live Behind-Window Liquid Glass & Blur Engine**: 5 theme modes (**Dark**, **Light**, **System**, **Blur**, and **Liquid Glass** with live `PrintWindow` behind-window blurring), smooth 0.0–10.0 Blur Intensity slider (default 6.0), symmetric 4-edge optical glass refraction, native 8-way borderless resizing, customizable Glass Opacity, and RGB color pickers.
-- **Multi-Account, In-Game Detection & Waiting Fallback**: Expandable sidebar `ACCOUNTS` list, unlimited parallel game boosting, automatic **In-Game (orange)** pause/resume via `CMsgClientPlayingSessionState`, resilient `Waiting / Reconnecting` backoff on server drops, AFK auto-responder (duplicate-free), and live **Steam CM Ping & Connection Quality** monitor.
-- **Active Drops & Auto-Switch**: Scans Steam badge data to list games with remaining trading card drops (`remaining_cards > 0`), allows one-click queueing, and automatically switches to the next eligible game when drops hit `0`.
-- **Inventory & Bulk Market Seller (4 Pricing Strategies)**: Groups cards & items by game with live Steam Community Market valuations and 15% fee breakdown. Supports **Undercut (-$0.01)**, **Instant Sell**, **Market / Median Price**, and **Custom Offset**, plus mobile confirmation prompts.
-- **Trade Consolidate & Account Balance**: Send Steam Trade Offers from selected alt accounts to your main account with item selection checkboxes, Select All / Deselect All, preflight session validation, and Mobile Confirmation notification banner. Track per-account inventory value, cards earned, net/gross revenue, boosted hours, and export directly to `SupBooster_Balance.csv` on Desktop.
-- **Telegram Bot Control (`/lang`, `/addaccount`, 15+ Commands)**: Remotely check `/status`, manage boosts, inspect `/drops`, switch bot language (`/lang en|tr|ru`), add accounts (`/addaccount <user> | <pass>`), and receive QR login images and card drop alerts.
-- **Dedicated Live Logs & Instant Settings Save**: Top-to-bottom live logs with auto-scroll in their own sidebar tab, and immediate `config.json` persistence on every setting change.
-- **Background Security & System Tray**: Credentials and refresh tokens are encrypted locally with Windows DPAPI in the background, paired with responsive System Tray controls (`Open`, `Start All`, `Stop All`, `Exit`).
+- **Real GPU HyperGlass Engine (`D3D11` + `DirectComposition` + `glass.hlsl`):** Live behind-window frosted acrylic glass with genuine curved Snell edge refraction, chromatic dispersion, sliding sidebar lens, and adjustable **Frost**, **Tint**, **Refraction**, **Saturation**, **Surface Wash**, and **Freeze when unfocused** controls (plus Dark, Light, and System themes).
+- **Dashboard Account Statistics & Claim Free Games:** Track total boost hours, total sold items, gross/net revenue, and top boosted game right on the Dashboard, and scan/claim permanent `+1` and temporary `100%`-off Steam giveaways across active accounts.
+- **Inventory Synchronization & AutoSell (`AutoSell`):** Full multi-page inventory synchronization (`7,500+` items), live market valuations with 4 bulk pricing strategies (**Undercut**, **Instant Sell**, **Market/Median**, **Custom Offset**), configurable **Auto-Sell** USD threshold, and price history tracking.
+- **Trade Consolidate (Cards-Only / All New Items):** Separate auto-send toggles for trading cards or all newly dropped inventory items, auto-fetched Target Trade URLs, optional `identity_secret` mobile confirmations, and clean balance CSV exports.
+- **Accounts, Logs, Import/Export & Prevent Sleep (`Uyku Engelleme`):** Account Health indicators, live **Logs** tab with **CSV/TXT export**, **Accounts CSV export**, Config **Backup / Import / Export / Restore**, **Prevent Sleep During Boost**, Process Priority control, Windows RAM optimizer, and fixed System Tray restore/minimized launch.
+- **Telegram Bot & Discord Webhook Alerts:** Remote management (`/status`, `/drops`, `/lang`, `/addaccount`, QR login) and instant card drop/error/status notifications across EN / TR / RU.
 
 ---
 
@@ -39,24 +37,20 @@ All credentials and session tokens are stored locally and encrypted with Windows
 
 ---
 
-# 🇹🇷 Türkçe Özet
+# 🇹🇷 Türkçe Özet (v1.5.0)
 
-**SupBooster v1.4.0**, **Rust** ile geliştirilmiş modern **Canlı Liquid Glass** arayüzlü çoklu hesap Steam saat kasma, kart düşürme, toplu pazar satış ve takas birleştirme aracıdır.
+**SupBooster v1.5.0**, **Rust** ile geliştirilmiş, **D3D11 + DirectComposition HyperGlass** motoruna sahip kapsamlı bir çoklu hesap Steam saat kasma, kart düşürme, otomatik satış ve takas aracıdır.
 
-- **Canlı Liquid Glass & Blur Motoru:** Arkadaki pencereleri canlı blurlayan `Liquid Glass` ve `Blur` modları (`0.0–10.0` arası hassas slider), tüm 4 kenarda eşit optik cam bükülmesi, 8 yönlü kenarsız pencere boyutlandırma ve yüksek kontrastlı Aydınlık/Koyu tema.
-- **Oyunda Algılama, Waiting Modu & AFK Düzeltmesi:** Hesapta oyun açıkken turuncu ikonla otomatik duraklatma, bağlantı kesintilerinde `Waiting` bekleme modu ve çiftsiz AFK otomatik yanıt.
-- **Takas & Bilanço (`Topla` / `Hesap Bilançosu`):** `(classid, instanceid)` düzeltmeli envanter, tek tek ürün seçip (`Tümünü Seç` destekli) ana hesaba aktarma, telefon mobil onay bilgilendirme kutusu, canlı envanter değeri ve Masaüstüne doğrudan `CSV` dışa aktarma.
-- **Pazar Fiyat Stratejileri:** `Undercut (-$0.01)`, `Instant Sell`, `Pazar Fiyatı` ve `Özel Ofset` ile gerçek fiyat hesaplamalı toplu satış.
-- **Telegram Botu & Canlı Loglar:** `/lang` ile tek dil seçimi, `/addaccount <kullanıcı> | <şifre>`, inline butonlar ve en alta akan ayrı Loglar sekmesi.
+- **Sistem ve UI Değişiklikleri:** Gerçek GPU **HyperGlass** cam kırılması + kayan lens, tam EN/TR/RU çeviriler ve tepsi/başlangıç düzeltmeleri.
+- **Dashboard & Envanter:** Hesap İstatistikleri kartı, tam envanter senkronizasyonu, **AutoSell**, Sadece Kartlar / Tüm Yeni Öğeler için ayrı otomatik takas gönderimi.
+- **Import / Export, Logs, Accounts & Uyku Engelleme:** Yapılandırma İçe/Dışa Aktarma, Logs CSV/TXT ve Accounts CSV dışa aktarma, Boost sırasında **Uyku Engelleme** ve RAM temizleyici.
 
 ---
 
-# 🇷🇺 Краткое описание (Русский)
+# 🇷🇺 Краткое описание (v1.5.0)
 
-**SupBooster v1.4.0** — быстрое десктоп-приложение на **Rust** с интерфейсом **Liquid Glass** для одновременного буста часов Steam, фарма коллекционных карточек, массовой продажи на Торговой площадке и сбора предметов на основной аккаунт.
+**SupBooster v1.5.0** — десктоп-приложение на **Rust** с движком **D3D11 + DirectComposition HyperGlass** для мультиаккаунт-буста часов Steam, фарма карт, автопродажи и сбора инвентаря.
 
-- **Живой Liquid Glass и Blur:** Размытие реальных окон позади приложения (`Blur` / `Liquid Glass`, ползунок `0.0–10.0`), симметричное 26px преломление на всех 4 сторонах и изменение размера окна за края.
-- **Статус «В игре», режим Waiting и AFK:** Оранжевый индикатор при запущенной игре на аккаунте, автоповтор при сбое сети и корректные одиночные ответы AFK.
-- **Обмен и Баланс:** Точное сопоставление `(classid, instanceid)`, сбор выбранных предметов с твинков на основу (`Выбрать все`), уведомление о подтверждении в Steam Mobile, оценка инвентаря и экспорт `CSV` на Рабочий стол.
-- **4 стратегии цены:** `Undercut (-$0.01)`, `Instant Sell`, `Рыночная цена` и `Свой сдвиг`.
-- **Telegram-бот и Логи:** Команды `/lang`, `/addaccount <логин> | <пароль>`, inline-кнопки и отдельная вкладка логов с автопрокруткой вниз.
+- **Системные и UI изменения:** Настоящий GPU **HyperGlass** с преломлением краёв и скользящей линзой, полная локализация EN/TR/RU.
+- **Dashboard, Инвентарь и AutoSell:** Статистика аккаунтов, синхронизация инвентаря, **AutoSell** по порогу цены и раздельный автообмен.
+- **Import / Export, Logs, Accounts и запрет сна:** Импорт/экспорт настроек, экспорт логов (CSV/TXT) и аккаунтов (CSV), запрет сна во время буста и оптимизатор RAM.

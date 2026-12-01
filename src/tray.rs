@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use eframe::egui;
 use tray_icon::{
@@ -8,6 +9,140 @@ use tray_icon::{
 use crate::data::{Account, AccountStatus};
 
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_32.rgba");
+
+static APP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn register_window_hwnd(hwnd: isize) {
+    if hwnd != 0 {
+        APP_HWND.store(hwnd, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn restore_and_focus_app_window() {
+    use std::ffi::c_void;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    let hwnd = APP_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+
+    unsafe {
+        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        if user32.is_null() {
+            return;
+        }
+        let p_show = GetProcAddress(user32, b"ShowWindow\0".as_ptr());
+        let p_iconic = GetProcAddress(user32, b"IsIconic\0".as_ptr());
+        let p_swp = GetProcAddress(user32, b"SetWindowPos\0".as_ptr());
+        let p_bring = GetProcAddress(user32, b"BringWindowToTop\0".as_ptr());
+        let p_fg = GetProcAddress(user32, b"SetForegroundWindow\0".as_ptr());
+        let p_act = GetProcAddress(user32, b"SetActiveWindow\0".as_ptr());
+        let p_inv = GetProcAddress(user32, b"InvalidateRect\0".as_ptr());
+
+        if !p_show.is_null() {
+            let show_win: unsafe extern "system" fn(isize, i32) -> i32 = std::mem::transmute(p_show);
+            let _ = show_win(hwnd, SW_SHOW);
+            if !p_iconic.is_null() {
+                let is_iconic: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_iconic);
+                if is_iconic(hwnd) != 0 {
+                    let _ = show_win(hwnd, SW_RESTORE);
+                }
+            }
+        }
+        if !p_swp.is_null() {
+            let set_pos: unsafe extern "system" fn(isize, isize, i32, i32, i32, i32, u32) -> i32 = std::mem::transmute(p_swp);
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = set_pos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            let _ = set_pos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
+        if !p_bring.is_null() {
+            let bring: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_bring);
+            let _ = bring(hwnd);
+        }
+        if !p_fg.is_null() {
+            let fg: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_fg);
+            let _ = fg(hwnd);
+        }
+        if !p_act.is_null() {
+            let act: unsafe extern "system" fn(isize) -> isize = std::mem::transmute(p_act);
+            let _ = act(hwnd);
+        }
+        if !p_inv.is_null() {
+            let inv: unsafe extern "system" fn(isize, *const c_void, i32) -> i32 = std::mem::transmute(p_inv);
+            let _ = inv(hwnd, std::ptr::null(), 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_and_focus_app_window() {}
+
+#[cfg(target_os = "windows")]
+pub fn hide_app_window_to_tray() {
+    use std::ffi::c_void;
+    const SW_HIDE: i32 = 0;
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+    let hwnd = APP_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        if !user32.is_null() {
+            let p_show = GetProcAddress(user32, b"ShowWindow\0".as_ptr());
+            if !p_show.is_null() {
+                let show_win: unsafe extern "system" fn(isize, i32) -> i32 = std::mem::transmute(p_show);
+                let _ = show_win(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn hide_app_window_to_tray() {}
+
+#[cfg(target_os = "windows")]
+pub fn minimize_app_window() {
+    use std::ffi::c_void;
+    const SW_MINIMIZE: i32 = 6;
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+    let hwnd = APP_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        if !user32.is_null() {
+            let p_show = GetProcAddress(user32, b"ShowWindow\0".as_ptr());
+            if !p_show.is_null() {
+                let show_win: unsafe extern "system" fn(isize, i32) -> i32 = std::mem::transmute(p_show);
+                let _ = show_win(hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn minimize_app_window() {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -47,6 +182,7 @@ impl TrayManager {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(tray_menu))
+            .with_menu_on_left_click(false)
             .with_tooltip(&initial_tooltip)
             .with_icon(icon)
             .build()
@@ -74,7 +210,9 @@ impl TrayManager {
                     std::process::exit(0);
                 }
                 if a == TrayAction::OpenWindow {
+                    restore_and_focus_app_window();
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 if let Ok(mut lock) = q_menu.lock() {
@@ -91,7 +229,9 @@ impl TrayManager {
             match event {
                 TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
                 | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+                    restore_and_focus_app_window();
                     ctx_icon.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_icon.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx_icon.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if let Ok(mut lock) = q_icon.lock() {
                         lock.push_back(TrayAction::OpenWindow);

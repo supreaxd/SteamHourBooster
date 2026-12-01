@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, FontId, RichText, Rounding, ScrollArea, Stroke, Ui, Vec2};
 use crate::data::{Account, AccountStatus, CustomThemeColors, ThemeMode};
@@ -17,6 +18,8 @@ enum DashFilter {
 pub struct DashboardView {
     filter: DashFilter,
     expanded_accounts: HashSet<u64>,
+    is_claiming_free: Arc<AtomicBool>,
+    free_claim_msg: Arc<Mutex<Option<String>>>,
 }
 
 impl DashboardView {
@@ -24,6 +27,8 @@ impl DashboardView {
         Self {
             filter: DashFilter::All,
             expanded_accounts: HashSet::new(),
+            is_claiming_free: Arc::new(AtomicBool::new(false)),
+            free_claim_msg: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -95,8 +100,68 @@ impl DashboardView {
                 if prism_filter_pill(ui, strings.pick("All", "Tümü", "Все"), Some(accounts.len()), self.filter == DashFilter::All, accent, theme_mode).clicked() {
                     self.filter = DashFilter::All;
                 }
+
+                let claiming = self.is_claiming_free.load(Ordering::SeqCst);
+                let free_lbl = if claiming {
+                    strings.pick("⏳ Checking Free...", "⏳ Ücretsiz Aranıyor...", "⏳ Поиск...")
+                } else {
+                    strings.pick("🎁 Claim Free Games", "🎁 Ücretsiz Oyun Al", "🎁 Забрать бесплатные")
+                };
+                if ui.button(free_lbl).on_hover_text(strings.pick(
+                    "Claim verified +1 free library games & scan Steam Store for temporary 100%-off promotions",
+                    "Hesaba +1 eklenen ücretsiz oyunları ve geçici süreli %100 indirimli oyunları denetleyip al",
+                    "Забрать бесплатные игры +1 и временные раздачи 100% в Steam",
+                )).clicked() && !claiming {
+                    let flag = self.is_claiming_free.clone();
+                    flag.store(true, Ordering::SeqCst);
+                    let msg_arc = self.free_claim_msg.clone();
+                    let ctx = ui.ctx().clone();
+                    let none_active_txt = strings.pick(
+                        "Found {} promo & {} +1 free game(s) — start boosting accounts first to claim.",
+                        "{} geçici ücretsiz, {} adet +1 oyun bulundu — almak için önce hesapları başlatın.",
+                        "Найдено {} промо и {} игр +1 — запустите аккаунты для получения.",
+                    ).to_string();
+                    let claimed_txt = strings.pick(
+                        "Checked & requested {} temporary free promo(s) + {} +1 game(s) across {} active account(s)!",
+                        "{} geçici ücretsiz promosyon + {} adet +1 oyun {} aktif hesap için kontrol edildi & talep edildi!",
+                        "Проверено и запрошено {} промо + {} игр +1 для {} активных аккаунтов!",
+                    ).to_string();
+                    crate::steam::get_runtime().spawn(async move {
+                        let scan = crate::free_games::find_all_claimable_free_games().await;
+                        let promo_cnt = scan.promo_free.len();
+                        let plus_one_cnt = scan.plus_one_free.len();
+                        let promo_names: Vec<String> = scan.promo_free.iter().take(3).map(|(_, n)| n.clone()).collect();
+                        let ids = scan.all_appids();
+                        let active = crate::steam::claim_free_games_all_active(ids);
+                        let base = if active == 0 {
+                            none_active_txt
+                                .replacen("{}", &promo_cnt.to_string(), 1)
+                                .replacen("{}", &plus_one_cnt.to_string(), 1)
+                        } else {
+                            claimed_txt
+                                .replacen("{}", &promo_cnt.to_string(), 1)
+                                .replacen("{}", &plus_one_cnt.to_string(), 1)
+                                .replacen("{}", &active.to_string(), 1)
+                        };
+                        let msg = if promo_names.is_empty() {
+                            base
+                        } else {
+                            format!("{} [{}]", base, promo_names.join(", "))
+                        };
+                        if let Ok(mut l) = msg_arc.lock() {
+                            *l = Some(msg);
+                        }
+                        flag.store(false, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    });
+                }
             });
         });
+
+        if let Some(ref free_msg) = self.free_claim_msg.lock().unwrap().clone() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("🎁 {}", free_msg)).font(FontId::proportional(11.5)).color(accent));
+        }
 
         ui.add_space(10.0);
 
@@ -119,6 +184,109 @@ impl DashboardView {
                     ui.label(RichText::new(strings.pick("🎒 Inventory Items", "🎒 Envanter Eşyası", "🎒 Инвентарь")).font(FontId::proportional(11.0)).color(muted));
                     ui.label(RichText::new(format!("{}", total_items)).font(FontId::proportional(20.0)).color(Color32::from_rgb(180, 140, 240)).strong());
                 });
+            });
+
+            // ─── ACCOUNT STATS CARD ───
+            let clean_usd = |v: f64| -> f64 {
+                if !v.is_finite() || v < 0.005 { 0.0 } else { v }
+            };
+            let total_gross: f64 = clean_usd(accounts.iter().filter_map(|a| a.lock().ok().map(|acc| acc.total_gross_earned)).sum());
+            let total_net: f64 = clean_usd(accounts.iter().filter_map(|a| a.lock().ok().map(|acc| acc.total_net_earned)).sum());
+            let total_items_sold: u64 = accounts.iter().filter_map(|a| a.lock().ok().map(|acc| acc.total_items_sold)).sum();
+            let top_game = accounts
+                .iter()
+                .filter_map(|a| a.lock().ok())
+                .flat_map(|acc| {
+                    let games = acc.games.clone();
+                    games.into_iter().map(move |g| (g.boosted_hours, g.name))
+                })
+                .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(_, name)| name)
+                .unwrap_or_else(|| "–".to_string());
+
+            ThemeEngine::card_frame(theme_mode, colors).show(ui, |ui| {
+                ui.label(RichText::new(strings.pick("📊 Account Statistics", "📊 Hesap İstatistikleri", "📊 Статистика аккаунтов")).font(FontId::proportional(13.0)).strong());
+                ui.add_space(6.0);
+                ui.columns(4, |cols| {
+                    cols[0].vertical(|ui| {
+                        ui.label(RichText::new(strings.pick("Total Boost Hours", "Toplam Boost Saati", "Всего часов буста")).font(FontId::proportional(10.0)).color(muted));
+                        ui.label(RichText::new(format!("{:.1}h", total_hours)).font(FontId::proportional(16.0)).strong().color(accent));
+                    });
+                    cols[1].vertical(|ui| {
+                        ui.label(RichText::new(strings.pick("Total Items Sold", "Toplam Satılan Eşya", "Всего продано")).font(FontId::proportional(10.0)).color(muted));
+                        ui.label(RichText::new(format!("{}", total_items_sold)).font(FontId::proportional(16.0)).strong().color(Color32::from_rgb(80, 225, 130)));
+                    });
+                    cols[2].vertical(|ui| {
+                        ui.label(RichText::new(strings.pick("Gross Earned", "Brüt Kazanç", "Валовый заработок")).font(FontId::proportional(10.0)).color(muted));
+                        ui.label(RichText::new(format!("${:.2}", total_gross)).font(FontId::proportional(16.0)).strong().color(Color32::from_rgb(255, 185, 60)));
+                    });
+                    cols[3].vertical(|ui| {
+                        ui.label(RichText::new(strings.pick("Net Earned", "Net Kazanç", "Чистый заработок")).font(FontId::proportional(10.0)).color(muted));
+                        ui.label(RichText::new(format!("${:.2}", total_net)).font(FontId::proportional(16.0)).strong().color(Color32::from_rgb(90, 215, 120)));
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(strings.pick("Top Boosted Game", "En Çok Boostlenen Oyun", "Топ игра по бусту")).font(FontId::proportional(10.0)).color(muted));
+                    ui.label(RichText::new(top_game).font(FontId::proportional(12.0)).strong());
+                });
+            });
+
+            // ─── MULTI-ACCOUNT BOOST GRAPH ───
+            ThemeEngine::card_frame(theme_mode, colors).show(ui, |ui| {
+                ui.label(RichText::new(strings.pick("📈 Multi-Account Boost Graph", "📈 Çoklu Hesap Boost Grafiği", "📈 График буста аккаунтов")).font(FontId::proportional(13.0)).strong());
+                ui.add_space(6.0);
+
+                // Snapshot account status before drawing so no Mutex lock is ever nested or held across UI calls
+                let snapshots: Vec<(String, bool, f64)> = accounts
+                    .iter()
+                    .filter_map(|arc| {
+                        arc.lock()
+                            .ok()
+                            .map(|a| (a.username.clone(), matches!(a.status, AccountStatus::Boosting), a.hours_boosted))
+                    })
+                    .collect();
+
+                let available_width = ui.available_width();
+                let count = snapshots.len().max(1);
+                let bar_width = ((available_width - ((count - 1) as f32 * 8.0)) / count as f32).clamp(40.0, 140.0);
+                let graph_height = 84.0;
+                let max_bar_h = snapshots.iter().map(|(_, _, h)| *h).fold(1.0_f64, f64::max);
+
+                ui.horizontal(|ui| {
+                    for (idx, (uname, is_boosting, hours_boosted)) in snapshots.iter().enumerate() {
+                        let bar_fill = if *is_boosting {
+                            (*hours_boosted / max_bar_h).clamp(0.25, 1.0) as f32
+                        } else {
+                            0.18
+                        };
+                        let bar_color = if *is_boosting {
+                            Color32::from_rgb(80, 225, 130)
+                        } else {
+                            Color32::from_rgb(220, 90, 90)
+                        };
+
+                        ui.vertical(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_width, graph_height), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, Rounding::same(4.0), Color32::from_rgba_unmultiplied(255, 255, 255, 8));
+                            let fill_rect = egui::Rect::from_min_max(
+                                egui::pos2(rect.min.x, rect.max.y - (graph_height * bar_fill)),
+                                rect.max,
+                            );
+                            ui.painter().rect_filled(fill_rect, Rounding::same(4.0), bar_color);
+                            ui.painter().rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(uname).font(FontId::proportional(10.0)).strong());
+                            ui.label(RichText::new(format!("{:.1}h", hours_boosted)).font(FontId::proportional(9.0)).color(muted));
+                        });
+                        if idx + 1 < snapshots.len() {
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(RichText::new(strings.pick("Green = Boosting, Red = Stopped", "Yeşil = Boosting, Kırmızı = Durdu", "Зеленый = Буст, Красный = Стоп")).font(FontId::proportional(9.0)).color(muted));
             });
 
             ui.add_space(12.0);
@@ -264,6 +432,11 @@ impl DashboardView {
                                         ui.add(egui::Image::new(img_url).fit_to_exact_size(Vec2::new(38.0, 18.0)).rounding(Rounding::same(3.0)));
                                         ui.label(RichText::new(&g.name).font(FontId::proportional(12.0)));
                                         ui.label(RichText::new(format!("AppID: {}", g.app_id)).font(FontId::proportional(10.5)).color(muted));
+                                        if let Some(t) = g.target_hours {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new(format!("🎯 {:.1}h / {:.1}h", g.boosted_hours, t)).font(FontId::proportional(10.5)).color(accent));
+                                            });
+                                        }
                                     });
                                 });
                             ui.add_space(2.0);

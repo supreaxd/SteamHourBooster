@@ -3,7 +3,36 @@ use eframe::egui::{self, Color32, FontId, RichText, Ui};
 use crate::data::{Account, AccountStatus, CustomThemeColors, ThemeMode};
 use crate::i18n::Strings;
 use crate::ping::{get_ping_status, trigger_ping_now, ConnectionQuality};
+use crate::system_monitor::get_system_summary;
 use crate::ui::components::muted_text;
+
+#[cfg(target_os = "windows")]
+fn get_disk_free_gb() -> Option<f64> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path = OsStr::new("C:\\").encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let mut free_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    unsafe {
+        if GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free_bytes,
+            &mut total_bytes,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Some(free_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_disk_free_gb() -> Option<f64> {
+    None
+}
 
 pub struct StatusBar;
 
@@ -111,6 +140,29 @@ impl StatusBar {
                         ));
                     if ping_resp.clicked() {
                         trigger_ping_now();
+                    }
+
+                    ui.label(RichText::new("·").color(muted));
+
+                    let (cpu, ram) = get_system_summary();
+                    ui.label(
+                        RichText::new(format!("● CPU: {:.0}%  ·  RAM: {:.1} MB", cpu, ram))
+                            .font(FontId::proportional(11.0))
+                            .color(Color32::from_rgb(140, 170, 205)),
+                    );
+
+                    ui.label(RichText::new("·").color(muted));
+
+                    if let Some(disk_free) = get_disk_free_gb() {
+                        ui.label(
+                            RichText::new(format!(
+                                "● Disk C: {:.1} GB {}",
+                                disk_free,
+                                strings.pick("free", "boş", "свободно")
+                            ))
+                                .font(FontId::proportional(11.0))
+                                .color(Color32::from_rgb(140, 170, 205)),
+                        );
                     }
                 });
             },

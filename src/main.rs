@@ -6,10 +6,19 @@ mod crypto;
 mod data;
 mod debug_log;
 mod free_games;
+#[cfg(target_os = "windows")]
+mod glass;
+mod http_client;
 mod i18n;
 mod inventory;
 mod logger;
+mod memory;
+mod notifications;
 mod ping;
+mod system_monitor;
+mod system_priority;
+mod discord;
+mod account_health;
 mod qr_auth;
 mod steam;
 mod telegram;
@@ -68,7 +77,7 @@ fn main() -> eframe::Result<()> {
             }
             cc.egui_ctx.set_fonts(fonts);
 
-            Ok(Box::new(app::SteamBoosterApp::new(cc)))
+            Ok(Box::new(app::SteamBoosterApp::new(cc, start_minimized)))
         }),
     )
 }
