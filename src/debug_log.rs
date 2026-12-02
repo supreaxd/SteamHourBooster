@@ -88,3 +88,43 @@ pub fn clear_packet_logs() {
         logs.clear();
     }
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct ApiHealthStats {
+    pub total_requests: u64,
+    pub rate_limited_429: u64,
+    pub error_count: u64,
+    pub last_latency_ms: u64,
+    pub cooldown_until_unix: u64,
+}
+
+static API_HEALTH_STATS: OnceLock<Mutex<ApiHealthStats>> = OnceLock::new();
+
+pub fn record_api_request(ok: bool, is_429: bool, latency_ms: u64, cooldown_secs: u64) {
+    let stats = API_HEALTH_STATS.get_or_init(|| Mutex::new(ApiHealthStats::default()));
+    if let Ok(mut s) = stats.lock() {
+        s.total_requests = s.total_requests.saturating_add(1);
+        s.last_latency_ms = latency_ms;
+        if is_429 {
+            s.rate_limited_429 = s.rate_limited_429.saturating_add(1);
+        }
+        if !ok {
+            s.error_count = s.error_count.saturating_add(1);
+        }
+        if cooldown_secs > 0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            s.cooldown_until_unix = s.cooldown_until_unix.max(now + cooldown_secs);
+        }
+    }
+}
+
+pub fn get_api_health_stats() -> ApiHealthStats {
+    API_HEALTH_STATS
+        .get_or_init(|| Mutex::new(ApiHealthStats::default()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}

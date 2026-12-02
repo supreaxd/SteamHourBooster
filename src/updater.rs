@@ -1,6 +1,22 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use crate::logger;
+
+static LATEST_CHANGELOG_INFO: OnceLock<Mutex<Option<ReleaseInfo>>> = OnceLock::new();
+
+pub fn get_cached_release_info() -> Option<ReleaseInfo> {
+    LATEST_CHANGELOG_INFO
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn store_cached_release_info(info: ReleaseInfo) {
+    if let Ok(mut g) = LATEST_CHANGELOG_INFO.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(info);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UpdateState {
@@ -200,11 +216,18 @@ pub async fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
                 };
 
                 let download_url = format!("https://github.com/{}/releases/download/{}/SupBoost.exe", clean_repo, tag_name);
+                let raw_content = extract_xml_tag(entry, "content").unwrap_or_default();
+                let cleaned_body = strip_basic_html(&raw_content);
+                let body = if cleaned_body.is_empty() {
+                    fetch_repo_changelog(&client, clean_repo).await.unwrap_or_else(|| "See GitHub Releases for full update details.".to_string())
+                } else {
+                    cleaned_body
+                };
                 return Ok(ReleaseInfo {
                     tag_name,
                     title,
                     version,
-                    body: "See GitHub Releases for full update details.".to_string(),
+                    body,
                     published_at: chrono::Local::now().to_rfc3339(),
                     asset_name: "SupBoost.exe".to_string(),
                     asset_size: 14_300_000,
@@ -251,11 +274,57 @@ pub async fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
 }
 
 fn extract_xml_tag(s: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
+    let open = format!("<{}", tag);
+    let idx = s.find(&open)?;
+    let gt = s[idx..].find('>')? + idx + 1;
     let close = format!("</{}>", tag);
-    let start = s.find(&open)? + open.len();
-    let end = s[start..].find(&close)? + start;
-    Some(s[start..end].trim().to_string())
+    let end = s[gt..].find(&close)? + gt;
+    Some(s[gt..end].trim().to_string())
+}
+
+fn strip_basic_html(s: &str) -> String {
+    let decoded = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</li>", "\n")
+        .replace("</p>", "\n");
+    let mut out = String::with_capacity(decoded.len());
+    let mut in_tag = false;
+    for ch in decoded.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn fetch_repo_changelog(client: &reqwest::Client, clean_repo: &str) -> Option<String> {
+    for branch in ["main", "master"] {
+        let url = format!("https://raw.githubusercontent.com/{}/{}/CHANGELOG.md", clean_repo, branch);
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(txt) = resp.text().await {
+                    if !txt.trim().is_empty() {
+                        return Some(txt);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Asynchronously check GitHub for new updates
@@ -268,7 +337,16 @@ pub fn check_for_updates(state_arc: Arc<Mutex<UpdateState>>, repo: String) {
     crate::steam::get_runtime().spawn(async move {
         logger::log_info(&format!("🔍 Checking GitHub repository `{}` for updates...", repo));
         match fetch_latest_release(&repo).await {
-            Ok(release) => {
+            Ok(mut release) => {
+                if release.body.trim().is_empty() || release.body.contains("See GitHub Releases") {
+                    let clean_repo = repo.trim().trim_start_matches("https://github.com/").trim_end_matches(".git");
+                    if let Ok(c) = reqwest::Client::builder().user_agent("SteamBooster-App-Updater").timeout(Duration::from_secs(8)).build() {
+                        if let Some(ch) = fetch_repo_changelog(&c, clean_repo).await {
+                            release.body = ch;
+                        }
+                    }
+                }
+                store_cached_release_info(release.clone());
                 let current_version = env!("CARGO_PKG_VERSION");
                 if is_newer(&release.version, current_version) {
                     logger::log_success(&format!(

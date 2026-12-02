@@ -5,6 +5,7 @@ mod autostart;
 mod crypto;
 mod data;
 mod debug_log;
+mod file_dialog;
 mod free_games;
 #[cfg(target_os = "windows")]
 mod glass;
@@ -22,6 +23,7 @@ mod account_health;
 mod qr_auth;
 mod steam;
 mod telegram;
+mod trade_rules;
 mod tray;
 mod ui;
 mod updater;
@@ -64,18 +66,27 @@ fn main() -> eframe::Result<()> {
             // Steam eşya ve profil simgeleri için egui_extras image loaders kurulumu
             egui_extras::install_image_loaders(&cc.egui_ctx);
 
-            // Windows Segoe UI Emoji & Segoe UI font desteği
+            // Windows Segoe UI Emoji & Segoe UI font desteği (buton & etiket metinleri dikeyde tam ortalı)
             let mut fonts = egui::FontDefinitions::default();
             if let Ok(emoji_bytes) = std::fs::read("C:\\Windows\\Fonts\\seguiemj.ttf") {
-                fonts.font_data.insert("segoe_emoji".to_owned(), egui::FontData::from_owned(emoji_bytes));
+                let mut emoji_font = egui::FontData::from_owned(emoji_bytes);
+                emoji_font.tweak.y_offset_factor = -0.04;
+                fonts.font_data.insert("segoe_emoji".to_owned(), emoji_font);
                 fonts.families.entry(egui::FontFamily::Proportional).or_default().push("segoe_emoji".to_owned());
                 fonts.families.entry(egui::FontFamily::Monospace).or_default().push("segoe_emoji".to_owned());
             }
             if let Ok(segoe_bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-                fonts.font_data.insert("segoe_ui".to_owned(), egui::FontData::from_owned(segoe_bytes));
+                let mut ui_font = egui::FontData::from_owned(segoe_bytes);
+                ui_font.tweak.y_offset_factor = -0.07;
+                fonts.font_data.insert("segoe_ui".to_owned(), ui_font);
                 fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe_ui".to_owned());
             }
             cc.egui_ctx.set_fonts(fonts);
+            cc.egui_ctx.tessellation_options_mut(|opts| {
+                opts.feathering = true;
+                opts.feathering_size_in_pixels = 1.0;
+                opts.round_text_to_pixels = true;
+            });
 
             Ok(Box::new(app::SteamBoosterApp::new(cc, start_minimized)))
         }),

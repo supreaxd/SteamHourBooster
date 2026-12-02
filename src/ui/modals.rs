@@ -47,11 +47,11 @@ impl ModalManager {
         let total_count = items.len();
         let total_gross: f64 = items
             .iter()
-            .map(|i| strategy.compute_price(i.market_price.unwrap_or(0.05), custom_offset))
+            .filter_map(|i| i.market_price.map(|p| strategy.compute_price(p, custom_offset)))
             .sum();
         let total_net: f64 = items
             .iter()
-            .map(|i| calculate_seller_receives(strategy.compute_price(i.market_price.unwrap_or(0.05), custom_offset)))
+            .filter_map(|i| i.market_price.map(|p| calculate_seller_receives(strategy.compute_price(p, custom_offset))))
             .sum();
         let total_fee: f64 = (total_gross - total_net).max(0.0);
 
@@ -105,8 +105,9 @@ impl ModalManager {
                 if is_selling {
                     egui::Frame::none()
                         .fill(Color32::from_rgba_unmultiplied(20, 30, 45, 230))
-                        .rounding(Rounding::same(8.0))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(90, 160, 240)))
+                        .rounding(Rounding::same(10.0))
+                        .stroke(Stroke::NONE)
+                        .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(90, 160, 240, 60)))
                         .inner_margin(egui::Margin::same(10.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -134,8 +135,9 @@ impl ModalManager {
                     if res.requires_mobile_confirmation || res.mobile_confirmation_count > 0 {
                         egui::Frame::none()
                             .fill(Color32::from_rgba_unmultiplied(20, 38, 26, 235))
-                            .rounding(Rounding::same(8.0))
-                            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(70, 220, 130)))
+                            .rounding(Rounding::same(10.0))
+                            .stroke(Stroke::NONE)
+                            .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(70, 220, 130, 75)))
                             .inner_margin(egui::Margin::same(12.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -155,8 +157,9 @@ impl ModalManager {
                     if res.error_count > 0 {
                         egui::Frame::none()
                             .fill(Color32::from_rgba_unmultiplied(40, 20, 20, 220))
-                            .rounding(Rounding::same(6.0))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(240, 90, 90)))
+                            .rounding(Rounding::same(8.0))
+                            .stroke(Stroke::NONE)
+                            .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(240, 90, 90, 60)))
                             .inner_margin(egui::Margin::same(8.0))
                             .show(ui, |ui| {
                                 let err_text = res.error_message.as_deref().unwrap_or("Failed to list some items on Steam Market");
@@ -245,58 +248,97 @@ impl ModalManager {
         let accent = Color32::from_rgb(colors.accent[0], colors.accent[1], colors.accent[2]);
 
         let state = updater.state.lock().unwrap().clone();
+        let cached_rel = crate::updater::get_cached_release_info();
         let has_update = matches!(state, UpdateState::UpdateAvailable { .. });
         let current_ver = env!("CARGO_PKG_VERSION");
 
-        let (window_title, header_text, sub_date) = match &state {
-            UpdateState::UpdateAvailable { version, release_title, published_at, .. } => {
+        let (window_title, header_text, sub_date, live_notes) = match &state {
+            UpdateState::UpdateAvailable { version, release_title, release_notes, published_at, .. } => {
                 let date_str = if published_at.len() >= 10 { &published_at[..10] } else { "Recent" };
                 (
                     format!("🚀 New Version Changelogs (v{})", version),
                     release_title.clone(),
                     format!("Published: {}", date_str),
+                    release_notes.clone(),
                 )
             }
-            _ => (
-                format!("📋 Release Changelogs (v{})", current_ver),
-                format!("SupBooster Official Release v{}", current_ver),
-                "Current Version".to_string(),
-            ),
+            _ => {
+                let (title, date, notes) = if let Some(ref rel) = cached_rel {
+                    let d = if rel.published_at.len() >= 10 { &rel.published_at[..10] } else { "Latest" };
+                    (
+                        format!("SupBooster Official Release v{}", current_ver),
+                        format!("Remote Latest: v{} ({})", rel.version, d),
+                        rel.body.clone(),
+                    )
+                } else {
+                    (
+                        format!("SupBooster Official Release v{}", current_ver),
+                        "Current Version".to_string(),
+                        String::new(),
+                    )
+                };
+                (format!("📋 Release Changelogs (v{})", current_ver), title, date, notes)
+            }
         };
 
         egui::Window::new(window_title)
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(540.0)
+            .default_width(580.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
 
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&header_text).font(FontId::proportional(16.0)).strong().color(accent));
-                    ui.label(RichText::new(&sub_date).font(FontId::proportional(11.0)).color(Color32::from_rgb(130, 150, 175)));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&header_text).font(FontId::proportional(16.0)).strong().color(accent));
+                        ui.label(RichText::new(&sub_date).font(FontId::proportional(11.0)).color(Color32::from_rgb(130, 150, 175)));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(strings.pick("↻ Refresh", "↻ Yenile", "↻ Обновить")).clicked() {
+                            let repo = crate::data::get_global_settings().github_repo;
+                            crate::updater::check_for_updates(updater.state.clone(), repo);
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
 
-                // Release notes list in pure English
                 ui.label(RichText::new("What's New, Bug Fixes & Improvements:").font(FontId::proportional(13.0)).strong());
                 ui.add_space(4.0);
 
-                let bullets = [
-                    "• SupBooster v1.4.1 Update — Trade Automation, Target Hours, Free Games & RAM Optimizer: Added optional HMAC-SHA1 Mobile Confirmations (identity_secret) for Consolidate trades & Bulk Market sells, plus automatic target Trade URL fetching from Steam privacy settings.",
-                    "• Full Inventory Pagination & Game Hour Targets: Paginates through full Steam inventories (up to 7,500+ items via more_items/last_assetid), tracks per-game boosted_hours against configurable Target Hours (auto-stops when reached), and activates the Settings Schedule Window.",
-                    "• One-Click Claim Free Games: Added Dashboard 'Claim Free Games' scanner for 100%-off Steam Store promotions plus background auto-claim scheduling across all connected accounts.",
-                    "• Background RAM & Performance Optimizer: Added Windows working-set trimming + cache pruning, automatic buffer/texture release when minimized or Liquid Glass is inactive, 5-min background RAM optimization, live RAM monitor, and 'Clean RAM Now' button.",
-                    "• Core v1.4.0 Features Included: Live behind-window Liquid Glass compositor, 0.0-10.0 Blur slider, 4-side UV glass refraction, 8-way borderless resize, orange In-Game pause indicator, Waiting reconnect fallback, and duplicate-free AFK auto-replies.",
-                ];
-
-                for b in &bullets {
-                    ui.label(RichText::new(*b).font(FontId::proportional(11.5)).color(Color32::from_rgb(205, 218, 230)));
-                    ui.add_space(3.0);
-                }
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    if !live_notes.trim().is_empty() && !live_notes.contains("See GitHub Releases") {
+                        for line in live_notes.lines() {
+                            let l = line.trim();
+                            if l.is_empty() {
+                                ui.add_space(4.0);
+                                continue;
+                            }
+                            let is_heading = l.starts_with('#');
+                            let clean = l.trim_start_matches('#').trim();
+                            let rt = if is_heading {
+                                RichText::new(clean).font(FontId::proportional(13.0)).color(accent).strong()
+                            } else {
+                                RichText::new(clean).font(FontId::proportional(11.5)).color(Color32::from_rgb(205, 218, 230))
+                            };
+                            ui.label(rt);
+                        }
+                    } else {
+                        let bullets = [
+                            "• v1.5.1: Added Active Steam Market Listings Manager ('My Listings') with 1-click Cancel & Auto-Reprice Undercut, plus Auto-Friend Alts <-> Main automation.",
+                            "• v1.5.1: Fixed HTTP 429 / 401 inventory & market price rate-limits with global pacing gates (2.8s inventory / 3.1s market), exponential backoff, and authenticated inventory cookies.",
+                            "• v1.5.1: Live Changelogs viewer now syncs release notes & CHANGELOG.md directly from GitHub.",
+                            "• v1.5.0: Added Chunked Trade Consolidation, Item Lock Blacklist/Whitelist, Duplicate Item Catcher, Highest Buy Order selling, Multi-Currency (USD/TRY/EUR/RUB/GBP), Badge/Gems Advisor, Discovery Queue, Proxy Pool Failover, Persistent/Filterable Logs & Startup 30s Staggered Sync.",
+                        ];
+                        for b in &bullets {
+                            ui.label(RichText::new(*b).font(FontId::proportional(11.5)).color(Color32::from_rgb(205, 218, 230)));
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -304,9 +346,10 @@ impl ModalManager {
 
                 if self.show_quota_warning {
                     egui::Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(255, 175, 50, 30))
-                        .rounding(Rounding::same(8.0))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 175, 50)))
+                        .fill(Color32::from_rgba_unmultiplied(255, 175, 50, 34))
+                        .rounding(Rounding::same(10.0))
+                        .stroke(Stroke::NONE)
+                        .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(255, 175, 50, 55)))
                         .inner_margin(egui::Margin::same(10.0))
                         .show(ui, |ui| {
                             ui.label(RichText::new(strings.quota_warning_title).font(FontId::proportional(12.5)).color(Color32::from_rgb(255, 185, 60)).strong());

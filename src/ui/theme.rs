@@ -35,16 +35,17 @@ impl ThemeEngine {
                 let panel_a = (content_w * 255.0).round().clamp(0.0, 220.0) as u8;
                 v.panel_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], panel_a);
                 v.window_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 220);
-                v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38));
-                v.extreme_bg_color = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 80);
-                v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
-                v.widgets.noninteractive.bg_stroke = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
-                v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
-                v.widgets.inactive.bg_stroke = Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30));
-                v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 30);
-                v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 68));
-                v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 44);
-                v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 90));
+                v.window_stroke = Stroke::NONE;
+                v.extreme_bg_color = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 95);
+                v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 12);
+                v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+                v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
+                v.widgets.inactive.bg_stroke = Stroke::NONE;
+                v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 34);
+                v.widgets.hovered.bg_stroke = Stroke::NONE;
+                v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 48);
+                v.widgets.active.bg_stroke = Stroke::NONE;
+                v.widgets.open.bg_stroke = Stroke::NONE;
                 v
             }
         };
@@ -63,6 +64,12 @@ impl ThemeEngine {
             visuals.widgets.hovered.bg_fill = Color32::from_rgb(214, 220, 230);
             visuals.widgets.inactive.bg_fill = Color32::from_rgb(230, 235, 242);
             visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(242, 245, 249);
+            visuals.window_stroke = Stroke::NONE;
+            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 225, 232));
+            visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+            visuals.widgets.active.bg_stroke = Stroke::NONE;
+            visuals.widgets.open.bg_stroke = Stroke::NONE;
 
             let lum = (colors.surface[0] as u32 * 299 + colors.surface[1] as u32 * 587 + colors.surface[2] as u32 * 114) / 1000;
             if lum < 160 {
@@ -87,9 +94,40 @@ impl ThemeEngine {
             if mode == ThemeMode::Dark || mode == ThemeMode::System {
                 visuals.panel_fill = surface_c32;
                 visuals.window_fill = Color32::from_rgb(
-                    surface_c32.r().saturating_add(6),
-                    surface_c32.g().saturating_add(8),
-                    surface_c32.b().saturating_add(12),
+                    surface_c32.r().saturating_add(8),
+                    surface_c32.g().saturating_add(10),
+                    surface_c32.b().saturating_add(16),
+                );
+                visuals.extreme_bg_color = Color32::from_rgb(
+                    surface_c32.r().saturating_sub(4),
+                    surface_c32.g().saturating_sub(4),
+                    surface_c32.b().saturating_sub(2),
+                );
+                visuals.window_stroke = Stroke::NONE;
+                visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(161, 161, 170, 32));
+                visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+                visuals.widgets.active.bg_stroke = Stroke::NONE;
+                visuals.widgets.open.bg_stroke = Stroke::NONE;
+                visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(
+                    surface_c32.r().saturating_add(10),
+                    surface_c32.g().saturating_add(12),
+                    surface_c32.b().saturating_add(18),
+                );
+                visuals.widgets.inactive.bg_fill = Color32::from_rgb(
+                    surface_c32.r().saturating_add(18),
+                    surface_c32.g().saturating_add(21),
+                    surface_c32.b().saturating_add(28),
+                );
+                visuals.widgets.hovered.bg_fill = Color32::from_rgb(
+                    surface_c32.r().saturating_add(28),
+                    surface_c32.g().saturating_add(32),
+                    surface_c32.b().saturating_add(42),
+                );
+                visuals.widgets.active.bg_fill = Color32::from_rgb(
+                    surface_c32.r().saturating_add(38),
+                    surface_c32.g().saturating_add(42),
+                    surface_c32.b().saturating_add(54),
                 );
             }
         }
@@ -97,16 +135,31 @@ impl ThemeEngine {
         visuals.hyperlink_color = accent_c32;
         visuals.selection.bg_fill = accent_c32;
         visuals.selection.stroke = Stroke::new(1.0_f32, accent_c32);
+        let soft_shadow = crate::ui::components::soft_card_shadow(mode);
+        visuals.window_shadow = soft_shadow;
+        visuals.popup_shadow = soft_shadow;
 
-        let r = if mode == ThemeMode::HyperGlass { 10.0 } else { 6.0 };
+        let r = if mode == ThemeMode::HyperGlass { 10.0 } else { 8.0 };
         visuals.widgets.noninteractive.rounding = Rounding::same(r);
         visuals.widgets.inactive.rounding = Rounding::same(r);
         visuals.widgets.hovered.rounding = Rounding::same(r);
         visuals.widgets.active.rounding = Rounding::same(r);
-        visuals.window_rounding = Rounding::same(12.0);
+        visuals.widgets.open.rounding = Rounding::same(r);
+        visuals.window_rounding = Rounding::same(14.0);
         visuals.menu_rounding = Rounding::same(10.0);
 
-        ctx.set_visuals(visuals);
+        // Soft feathered tessellation + pixel-aligned text + balanced button padding/centering
+        ctx.tessellation_options_mut(|opts| {
+            opts.feathering = true;
+            opts.feathering_size_in_pixels = 1.25;
+            opts.round_text_to_pixels = true;
+        });
+
+        ctx.style_mut(|style| {
+            style.spacing.button_padding = eframe::egui::vec2(12.0, 6.0);
+            style.spacing.interact_size = eframe::egui::vec2(40.0, 28.0);
+            style.visuals = visuals.clone();
+        });
     }
 
     /// Panel frame for Sidebar, TopBar, StatusBar, and CentralPanel
@@ -126,7 +179,7 @@ impl ThemeEngine {
             }
             ThemeMode::Light => (
                 Color32::from_rgb(244, 246, 250),
-                Stroke::new(1.0_f32, Color32::from_rgb(220, 226, 235)),
+                Stroke::NONE,
             ),
             _ => {
                 let s = if is_sidebar {
@@ -154,86 +207,73 @@ impl ThemeEngine {
         }
     }
 
-    /// Card frame with specular HyperGlass edge refraction or crisp solid backing
+    /// Borderless elevated card frame with soft diffused shadow so rounded corners look smooth
     pub fn card_frame(mode: ThemeMode, colors: &CustomThemeColors) -> Frame {
-        let (fill, stroke, rounding) = match mode {
+        let (fill, rounding) = match mode {
             ThemeMode::HyperGlass => {
                 let (_, content_w) = hyperglass_washes(colors.hg_surface);
-                let a = (content_w * 255.0 * 1.05).round().clamp(4.0, 210.0) as u8;
+                let a = (content_w * 255.0 * 1.05).round().clamp(10.0, 215.0) as u8;
                 (
                     Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a),
-                    // Subtle whispered glass border matching dark translucent reference (never thick white wireframes)
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
                     Rounding::same(14.0),
                 )
             }
             ThemeMode::Light => (
                 Color32::from_rgb(252, 253, 255),
-                Stroke::new(1.0_f32, Color32::from_rgb(212, 220, 232)),
-                Rounding::same(8.0),
+                Rounding::same(12.0),
             ),
             _ => (
                 Color32::from_rgb(
-                    colors.surface[0].saturating_add(8),
-                    colors.surface[1].saturating_add(10),
-                    colors.surface[2].saturating_add(16),
+                    colors.surface[0].saturating_add(11),
+                    colors.surface[1].saturating_add(13),
+                    colors.surface[2].saturating_add(20),
                 ),
-                Stroke::new(1.0_f32, Color32::from_rgb(42, 56, 75)),
-                Rounding::same(8.0),
+                Rounding::same(12.0),
             ),
         };
 
         Frame {
             inner_margin: Margin::same(14.0),
-            outer_margin: Margin::symmetric(2.0, 5.0),
+            outer_margin: Margin::symmetric(3.0, 6.0),
             rounding,
             fill,
-            stroke,
-            ..Default::default()
+            stroke: Stroke::NONE,
+            shadow: crate::ui::components::soft_card_shadow(mode),
         }
     }
 
-    /// Interactive card frame with accent highlight when active/hovered
+    /// Interactive card frame with soft accent shadow when active/hovered
     #[allow(dead_code)]
     pub fn active_card_frame(colors: &CustomThemeColors) -> Frame {
         let accent = Color32::from_rgb(colors.accent[0], colors.accent[1], colors.accent[2]);
         Frame {
             inner_margin: Margin::same(12.0),
             outer_margin: Margin::symmetric(0.0, 4.0),
-            rounding: Rounding::same(10.0),
-            fill: Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 140),
-            stroke: Stroke::new(1.5_f32, accent),
-            ..Default::default()
+            rounding: Rounding::same(12.0),
+            fill: Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 165),
+            stroke: Stroke::NONE,
+            shadow: crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85)),
         }
     }
 
     /// Floating bottom bar frame for inventory bulk selling
     pub fn floating_bar_frame(mode: ThemeMode, colors: &CustomThemeColors) -> Frame {
-        let (fill, stroke_color) = match mode {
+        let fill = match mode {
             ThemeMode::HyperGlass => {
-                let a = (hyperglass_bar_wash(colors.hg_surface) * 255.0).round().clamp(75.0, 220.0) as u8;
-                (
-                    Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a),
-                    Color32::from_rgba_unmultiplied(235, 245, 255, 130),
-                )
+                let a = (hyperglass_bar_wash(colors.hg_surface) * 255.0).round().clamp(85.0, 225.0) as u8;
+                Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a)
             }
-            ThemeMode::Light => (
-                Color32::from_rgb(238, 242, 248),
-                Color32::from_rgb(colors.accent[0], colors.accent[1], colors.accent[2]),
-            ),
-            _ => (
-                Color32::from_rgb(28, 36, 48),
-                Color32::from_rgb(colors.accent[0], colors.accent[1], colors.accent[2]),
-            ),
+            ThemeMode::Light => Color32::from_rgb(248, 250, 253),
+            _ => Color32::from_rgb(30, 38, 52),
         };
 
         Frame {
             inner_margin: Margin::symmetric(16.0, 10.0),
-            outer_margin: Margin::same(4.0),
-            rounding: Rounding::same(12.0),
+            outer_margin: Margin::same(6.0),
+            rounding: Rounding::same(14.0),
             fill,
-            stroke: Stroke::new(1.5_f32, stroke_color),
-            shadow: Default::default(),
+            stroke: Stroke::NONE,
+            shadow: crate::ui::components::soft_card_shadow(mode),
         }
     }
 
@@ -242,6 +282,7 @@ impl ThemeEngine {
         if rect.width() < 16.0 || rect.height() < 16.0 {
             return;
         }
+        let rect = crate::ui::components::snap_rect_to_pixels(rect, painter.ctx().pixels_per_point());
         let inset = (rounding * 0.75).max(6.0).min(rect.width().min(rect.height()) * 0.32);
         // Top specular edge
         painter.line_segment(
@@ -249,7 +290,7 @@ impl ThemeEngine {
                 eframe::egui::pos2(rect.left() + inset, rect.top() + 0.6),
                 eframe::egui::pos2(rect.right() - inset, rect.top() + 0.6),
             ],
-            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
         );
         // Bottom cool refraction edge
         painter.line_segment(
@@ -257,7 +298,7 @@ impl ThemeEngine {
                 eframe::egui::pos2(rect.left() + inset, rect.bottom() - 0.6),
                 eframe::egui::pos2(rect.right() - inset, rect.bottom() - 0.6),
             ],
-            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(205, 235, 255, 26)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(205, 235, 255, 24)),
         );
         // Left edge refraction
         painter.line_segment(
@@ -265,7 +306,7 @@ impl ThemeEngine {
                 eframe::egui::pos2(rect.left() + 0.6, rect.top() + inset),
                 eframe::egui::pos2(rect.left() + 0.6, rect.bottom() - inset),
             ],
-            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(245, 250, 255, 28)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 250, 255, 26)),
         );
         // Right edge refraction
         painter.line_segment(
@@ -273,7 +314,7 @@ impl ThemeEngine {
                 eframe::egui::pos2(rect.right() - 0.6, rect.top() + inset),
                 eframe::egui::pos2(rect.right() - 0.6, rect.bottom() - inset),
             ],
-            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(205, 235, 255, 26)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(205, 235, 255, 24)),
         );
     }
 

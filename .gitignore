@@ -20,3 +20,8 @@ desktop.ini
 booster_config.json
 accounts.json
 *.log
+
+# ── Local Agent / Scratch Files (Never Push) ──
+GEMINI.md
+MEMORY.md
+edit_inv.py

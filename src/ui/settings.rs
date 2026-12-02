@@ -1,6 +1,8 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, FontId, RichText, ScrollArea, Ui};
 use crate::autostart;
-use crate::data::{AppSettings, CustomThemeColors, ThemeMode};
+use crate::data::{AppSettings, CustomThemeColors, DisplayCurrency, ThemeMode};
 use crate::i18n::{Language, Strings};
 use crate::ui::components::muted_text;
 use crate::ui::theme::ThemeEngine;
@@ -15,6 +17,9 @@ pub struct SettingsView {
     pub accent_hsva: egui::ecolor::Hsva,
     pub synced_rgb: Option<([u8; 3], [u8; 3], [u8; 3])>,
     pub ram_status_msg: Option<String>,
+    pub new_proxy_input: String,
+    pub is_testing_proxies: Arc<AtomicBool>,
+    pub proxy_test_results: Arc<Mutex<Vec<(String, Result<(u128, String), String>)>>>,
 }
 
 fn rgb_u8_to_hsva(rgb: [u8; 3]) -> egui::ecolor::Hsva {
@@ -43,6 +48,9 @@ impl SettingsView {
             accent_hsva: rgb_u8_to_hsva(def.accent),
             synced_rgb: None,
             ram_status_msg: None,
+            new_proxy_input: String::new(),
+            is_testing_proxies: Arc::new(AtomicBool::new(false)),
+            proxy_test_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -563,6 +571,36 @@ impl SettingsView {
                             .color(muted),
                         );
                     });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut settings.auto_sell_cards_only,
+                            strings.pick("Trading Cards Only", "Yalnızca Kartlar", "Только карточки"),
+                        );
+                        ui.checkbox(
+                            &mut settings.auto_sell_duplicates_only,
+                            strings.pick("Duplicates Only (Keep 1)", "Yalnızca Tekrar Edenler (1 Bırak)", "Только дубликаты (оставить 1)"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(strings.pick("Game / AppID Filter:", "Oyun / AppID Filtresi:", "Фильтр игр / AppID:"))
+                                .font(FontId::proportional(11.5)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut settings.auto_sell_game_filter)
+                                .hint_text(strings.pick("Empty = All (e.g. CS2, 730, Portal)", "Boş = Tümü (ör. CS2, 730, Portal)", "Пусто = все (напр. CS2, 730)"))
+                                .desired_width(220.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(strings.pick("Daily Sell Limit (0 = Unlimited):", "Günlük Satış Limiti (0 = Sınırsız):", "Дневной лимит (0 = безлимит):"))
+                                .font(FontId::proportional(11.5)),
+                        );
+                        ui.add(egui::DragValue::new(&mut settings.auto_sell_daily_limit).range(0..=5000));
+                    });
                 }
 
                 ui.add_space(6.0);
@@ -727,34 +765,45 @@ impl SettingsView {
                         );
                     }
                     if ui.button(RichText::new(strings.pick("📥 Import", "📥 İçe Aktar", "📥 Импорт")).font(FontId::proportional(12.0))).clicked() {
-                        let path = std::env::temp_dir().join("steambooster_backup.json");
-                        match crate::data::AppConfig::import_config(&path) {
-                            Ok(()) => {
-                                crate::logger::log_info(&format!("Yapılandırma içe aktarıldı: {}", path.display()));
-                                crate::notifications::show_toast(
-                                    "SupBooster",
-                                    strings.pick("Config imported! Restart app.", "Yapılandırma içe aktarıldı! Uygulamayı yeniden başlatın.", "Настройки импортированы! Перезапустите."),
-                                );
-                            }
-                            Err(e) => {
-                                crate::logger::log_error(&format!("Import error: {}", e));
-                                crate::notifications::show_toast("SupBooster", &e);
+                        if let Some(path) = crate::file_dialog::pick_open_file(
+                            strings.pick("Import Config JSON", "Yapılandırma JSON İçe Aktar", "Импорт настроек JSON"),
+                            "JSON Config",
+                            "json",
+                        ) {
+                            match crate::data::AppConfig::import_config(&path) {
+                                Ok(()) => {
+                                    crate::logger::log_info(&format!("Yapılandırma içe aktarıldı: {}", path.display()));
+                                    crate::notifications::show_toast(
+                                        "SupBooster",
+                                        strings.pick("Config imported! Restart app.", "Yapılandırma içe aktarıldı! Uygulamayı yeniden başlatın.", "Настройки импортированы! Перезапустите."),
+                                    );
+                                }
+                                Err(e) => {
+                                    crate::logger::log_error(&format!("Import error: {}", e));
+                                    crate::notifications::show_toast("SupBooster", &e);
+                                }
                             }
                         }
                     }
                     if ui.button(RichText::new(strings.pick("📤 Export", "📤 Dışa Aktar", "📤 Экспорт")).font(FontId::proportional(12.0))).clicked() {
-                        let path = std::env::temp_dir().join("steambooster_backup.json");
-                        match crate::data::AppConfig::export_config(&path) {
-                            Ok(()) => {
-                                crate::logger::log_info(&format!("Yapılandırma dışa aktarıldı: {}", path.display()));
-                                crate::notifications::show_toast(
-                                    "SupBooster",
-                                    strings.pick("Config exported to Temp!", "Yapılandırma dışa aktarıldı!", "Настройки экспортированы!"),
-                                );
-                            }
-                            Err(e) => {
-                                crate::logger::log_error(&format!("Export error: {}", e));
-                                crate::notifications::show_toast("SupBooster", &e);
+                        if let Some(path) = crate::file_dialog::pick_save_file(
+                            strings.pick("Export Config JSON", "Yapılandırma JSON Dışa Aktar", "Экспорт настроек JSON"),
+                            "steambooster_backup.json",
+                            "JSON Config",
+                            "json",
+                        ) {
+                            match crate::data::AppConfig::export_config(&path) {
+                                Ok(()) => {
+                                    crate::logger::log_info(&format!("Yapılandırma dışa aktarıldı: {}", path.display()));
+                                    crate::notifications::show_toast(
+                                        "SupBooster",
+                                        strings.pick("Config exported!", "Yapılandırma dışa aktarıldı!", "Настройки экспортированы!"),
+                                    );
+                                }
+                                Err(e) => {
+                                    crate::logger::log_error(&format!("Export error: {}", e));
+                                    crate::notifications::show_toast("SupBooster", &e);
+                                }
                             }
                         }
                     }
@@ -785,78 +834,195 @@ impl SettingsView {
                 ui.label(RichText::new(strings.pick("📤 Data Export", "📤 Veri Dışa Aktarımı", "📤 Экспорт данных")).font(FontId::proportional(14.5)).strong());
                 ui.add_space(6.0);
                 ui.label(RichText::new(strings.pick(
-                    "Export card drop history, accounts and live logs.",
-                    "Kart düşüş geçmişini, hesapları ve canlı logları dışa aktarabilirsiniz.",
-                    "Экспорт истории выпадения карт, аккаунтов и живых логов.",
+                    "Export card drop history and accounts to CSV (log import/export is in the Logs tab).",
+                    "Kart düşüş geçmişini ve hesapları CSV olarak dışa aktarabilirsiniz (log içe/dışa aktarma Loglar sekmesindedir).",
+                    "Экспорт истории выпадения карт и аккаунтов в CSV (импорт/экспорт логов на вкладке Логов).",
                 )).font(FontId::proportional(11.0)).color(muted));
                 ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(RichText::new(strings.pick("🃏 Export Card Drops CSV", "🃏 Kart Düşüş CSV", "🃏 Экспорт карт CSV")).font(FontId::proportional(12.0))).clicked() {
-                        let path = std::env::temp_dir().join("steambooster_card_drops.csv");
-                        match crate::inventory::export_card_drops_csv(&path) {
-                            Ok(()) => {
-                                crate::logger::log_info(&format!("Kart düşüşleri CSV'ye aktarıldı: {}", path.display()));
-                                crate::notifications::show_toast(
-                                    "SupBooster",
-                                    strings.pick("Card drops exported to CSV!", "Kart düşüşleri CSV'ye aktarıldı!", "Дропы карт экспортированы в CSV!"),
-                                );
+                        if let Some(path) = crate::file_dialog::pick_save_file(
+                            strings.pick("Export Card Drops CSV", "Kart Düşüşlerini CSV Olarak Kaydet", "Экспорт дропов карт CSV"),
+                            "steambooster_card_drops.csv",
+                            "CSV Files",
+                            "csv",
+                        ) {
+                            match crate::inventory::export_card_drops_csv(&path) {
+                                Ok(()) => {
+                                    crate::logger::log_info(&format!("Kart düşüşleri CSV'ye aktarıldı: {}", path.display()));
+                                    crate::notifications::show_toast(
+                                        "SupBooster",
+                                        strings.pick("Card drops exported to CSV!", "Kart düşüşleri CSV'ye aktarıldı!", "Дропы карт экспортированы в CSV!"),
+                                    );
+                                }
+                                Err(e) => crate::logger::log_error(&format!("Kart düşüş CSV hatası: {}", e)),
                             }
-                            Err(e) => crate::logger::log_error(&format!("Kart düşüş CSV hatası: {}", e)),
                         }
                     }
                     if ui.button(RichText::new(strings.pick("👥 Export Accounts CSV", "👥 Hesaplar CSV", "👥 Экспорт аккаунтов CSV")).font(FontId::proportional(12.0))).clicked() {
-                        let path = std::env::temp_dir().join("steambooster_accounts.csv");
-                        match crate::data::export_accounts_csv(&path) {
-                            Ok(()) => {
-                                crate::logger::log_info(&format!("Hesaplar CSV'ye aktarıldı: {}", path.display()));
-                                crate::notifications::show_toast(
-                                    "SupBooster",
-                                    strings.pick("Accounts exported to CSV!", "Hesaplar CSV'ye aktarıldı!", "Аккаунты экспортированы в CSV!"),
-                                );
+                        if let Some(path) = crate::file_dialog::pick_save_file(
+                            strings.pick("Export Accounts CSV", "Hesapları CSV Olarak Kaydet", "Экспорт аккаунтов CSV"),
+                            "steambooster_accounts.csv",
+                            "CSV Files",
+                            "csv",
+                        ) {
+                            match crate::data::export_accounts_csv(&path) {
+                                Ok(()) => {
+                                    crate::logger::log_info(&format!("Hesaplar CSV'ye aktarıldı: {}", path.display()));
+                                    crate::notifications::show_toast(
+                                        "SupBooster",
+                                        strings.pick("Accounts exported to CSV!", "Hesaplar CSV'ye aktarıldı!", "Аккаунты экспортированы в CSV!"),
+                                    );
+                                }
+                                Err(e) => crate::logger::log_error(&format!("Hesaplar CSV hatası: {}", e)),
                             }
-                            Err(e) => crate::logger::log_error(&format!("Hesaplar CSV hatası: {}", e)),
                         }
                     }
-                    if ui.button(RichText::new(strings.pick("📄 Export Logs CSV", "📄 Log CSV", "📄 Экспорт логов CSV")).font(FontId::proportional(12.0))).clicked() {
-                        let path = std::env::temp_dir().join("steambooster_logs.csv");
-                        match crate::logger::export_logs_csv(&path) {
-                            Ok(()) => {
-                                crate::logger::log_info(&format!("Loglar CSV'ye aktarıldı: {}", path.display()));
-                                crate::notifications::show_toast(
-                                    "SupBooster",
-                                    strings.pick("Logs exported to CSV!", "Loglar CSV'ye aktarıldı!", "Логи экспортированы в CSV!"),
-                                );
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // ─── 8. OTOMASYON, PARA BİRİMİ, BAŞLANGIÇ SENKRONİZASYONU & PROXY HAVUZU ───
+            ThemeEngine::card_frame(theme_mode, &colors).show(ui, |ui| {
+                let muted = muted_text(theme_mode);
+                ui.label(
+                    RichText::new(strings.pick(
+                        "⚙ Automation, Currency, Sync & Proxy Pool",
+                        "⚙ Otomasyon, Para Birimi, Envanter Senkronizasyonu & Proxy Havuzu",
+                        "⚙ Автоматизация, валюта, синхронизация и прокси-пул",
+                    ))
+                    .font(FontId::proportional(14.5))
+                    .strong(),
+                );
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(strings.pick("Display Currency:", "Gösterim Para Birimi:", "Валюта:")).font(FontId::proportional(12.0)));
+                    egui::ComboBox::from_id_salt("settings_currency_combo")
+                        .width(90.0)
+                        .selected_text(settings.display_currency.code())
+                        .show_ui(ui, |ui| {
+                            for cur in [DisplayCurrency::Usd, DisplayCurrency::Try, DisplayCurrency::Eur, DisplayCurrency::Rub, DisplayCurrency::Gbp] {
+                                ui.selectable_value(&mut settings.display_currency, cur, cur.code());
                             }
-                            Err(e) => crate::logger::log_error(&format!("Log CSV hatası: {}", e)),
+                        });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.checkbox(
+                    &mut settings.auto_refresh_inventories_on_launch,
+                    strings.pick(
+                        "Auto-refresh all account inventories after launch (staggered)",
+                        "Uygulama açıldığında tüm hesap envanterlerini otomatik yenile (sıralı)",
+                        "Авто-обновление инвентаря всех аккаунтов после запуска",
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(strings.pick("Initial delay (sec):", "İlk bekleme (sn):", "Задержка (сек):")).font(FontId::proportional(11.5)).color(muted));
+                    ui.add(egui::DragValue::new(&mut settings.startup_inventory_delay_secs).range(5..=300));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(strings.pick("Between accounts (sec):", "Hesaplar arası (sn):", "Интервал (сек):")).font(FontId::proportional(11.5)).color(muted));
+                    ui.add(egui::DragValue::new(&mut settings.startup_inventory_stagger_secs).range(1..=60));
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut settings.scheduled_consolidate_enabled,
+                        strings.pick("Scheduled Auto-Consolidate (hour):", "Zamanlı Oto-Toplama (saat):", "Авто-сбор по расписанию (час):"),
+                    );
+                    ui.add(egui::DragValue::new(&mut settings.scheduled_consolidate_hour).range(0..=23).suffix(":00"));
+                    ui.add_space(12.0);
+                    ui.checkbox(
+                        &mut settings.scheduled_autosell_enabled,
+                        strings.pick("Scheduled Auto-Sell (hour):", "Zamanlı Oto-Satış (saat):", "Авто-продажа по расписанию (час):"),
+                    );
+                    ui.add(egui::DragValue::new(&mut settings.scheduled_autosell_hour).range(0..=23).suffix(":00"));
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(strings.pick("Steam Web API Key (optional, for Ban Check & IEcon):", "Steam Web API Anahtarı (opsiyonel, Ban Kontrolü & Teklifler):", "Steam Web API Key (опционально):")).font(FontId::proportional(11.5)));
+                    ui.add(egui::TextEdit::singleline(&mut settings.steam_web_api_key).password(true).desired_width(240.0));
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.checkbox(
+                    &mut settings.proxy_failover_enabled,
+                    strings.pick("Enable automatic Proxy Pool failover on timeout / 429", "Zaman aşımı / 429'da otomatik Proxy Havuzu geçişi aktif", "Авто-переключение прокси при сбое / 429"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_proxy_input)
+                            .hint_text("http://user:pass@ip:port or socks5://ip:port")
+                            .desired_width(280.0),
+                    );
+                    if ui.button(strings.pick("+ Add Proxy", "+ Proxy Ekle", "+ Добавить")).clicked() {
+                        let p = self.new_proxy_input.trim().to_string();
+                        if !p.is_empty() && !settings.proxy_pool.contains(&p) {
+                            settings.proxy_pool.push(p);
+                            self.new_proxy_input.clear();
                         }
                     }
-                    if ui.button(RichText::new(strings.pick("📝 Export Logs TXT", "📝 Log TXT", "📝 Экспорт логов TXT")).font(FontId::proportional(12.0))).clicked() {
-                        let path = std::env::temp_dir().join("steambooster_logs.txt");
-                        match crate::logger::export_logs_txt(&path) {
-                            Ok(()) => {
-                                crate::logger::log_info(&format!("Loglar TXT'ye aktarıldı: {}", path.display()));
-                                crate::notifications::show_toast(
-                                    "SupBooster",
-                                    strings.pick("Logs exported to TXT!", "Loglar TXT'ye aktarıldı!", "Логи экспортированы в TXT!"),
-                                );
+                    let testing = self.is_testing_proxies.load(Ordering::SeqCst);
+                    let test_lbl = if testing {
+                        strings.pick("⏳ Testing Pool...", "⏳ Havuz Test Ediliyor...", "⏳ Тест прокси...")
+                    } else {
+                        strings.pick("⚡ Test Proxy Pool", "⚡ Proxy Havuzunu Test Et", "⚡ Проверить пул")
+                    };
+                    if ui.button(test_lbl).clicked() && !testing && !settings.proxy_pool.is_empty() {
+                        let flag = self.is_testing_proxies.clone();
+                        flag.store(true, Ordering::SeqCst);
+                        let res_arc = self.proxy_test_results.clone();
+                        let pool = settings.proxy_pool.clone();
+                        let ctx = ui.ctx().clone();
+                        crate::steam::get_runtime().spawn(async move {
+                            let res = crate::inventory::test_proxy_pool(pool).await;
+                            if let Ok(mut g) = res_arc.lock() {
+                                *g = res;
                             }
-                            Err(e) => crate::logger::log_error(&format!("Log TXT hatası: {}", e)),
-                        }
+                            flag.store(false, Ordering::SeqCst);
+                            ctx.request_repaint();
+                        });
                     }
                 });
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new(strings.pick("🗑️ Clear Logs", "🗑️ Logları Temizle", "🗑️ Очистить логи")).font(FontId::proportional(12.0))).clicked() {
-                        crate::logger::clear_logs();
-                        crate::logger::log_info("Loglar temizlendi.");
-                        crate::notifications::show_toast(
-                            "SupBooster",
-                            strings.pick("Logs cleared!", "Loglar temizlendi!", "Логи очищены!"),
-                        );
+                let mut rm_proxy: Option<usize> = None;
+                for (idx, p) in settings.proxy_pool.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(p).font(FontId::monospace(11.0)));
+                        if ui.small_button("✕").clicked() {
+                            rm_proxy = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = rm_proxy {
+                    settings.proxy_pool.remove(idx);
+                }
+
+                if let Ok(results) = self.proxy_test_results.lock() {
+                    for (prx, res) in results.iter() {
+                        let (txt, col) = match res {
+                            Ok((ms, ip)) => (format!("✔ {} — {} ms ({})", prx, ms, ip), Color32::from_rgb(80, 225, 130)),
+                            Err(e) => (format!("✖ {} — {}", prx, e), Color32::from_rgb(255, 105, 105)),
+                        };
+                        ui.label(RichText::new(txt).font(FontId::proportional(10.5)).color(col));
                     }
-                });
+                }
             });
 
             ui.add_space(12.0);

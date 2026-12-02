@@ -163,7 +163,39 @@ impl StatusBar {
                                 .font(FontId::proportional(11.0))
                                 .color(Color32::from_rgb(140, 170, 205)),
                         );
+                        ui.label(RichText::new("·").color(muted));
                     }
+
+                    let api_stats = crate::debug_log::get_api_health_stats();
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let cooldown_rem = api_stats.cooldown_until_unix.saturating_sub(now_unix);
+                    let (api_txt, api_col) = if cooldown_rem > 0 {
+                        (
+                            format!("● API: 429 Cooldown ({}s)", cooldown_rem),
+                            Color32::from_rgb(255, 175, 65),
+                        )
+                    } else if api_stats.rate_limited_429 > 0 {
+                        (
+                            format!("● API: OK ({}ms · 429:{})", api_stats.last_latency_ms, api_stats.rate_limited_429),
+                            Color32::from_rgb(120, 210, 160),
+                        )
+                    } else {
+                        (
+                            format!("● API: OK ({}ms)", api_stats.last_latency_ms),
+                            Color32::from_rgb(90, 220, 130),
+                        )
+                    };
+                    ui.label(RichText::new(api_txt).font(FontId::proportional(11.0)).color(api_col))
+                        .on_hover_text(format!(
+                            "Requests: {} | 429 Rate Limits: {} | Errors: {} | Last Latency: {} ms",
+                            api_stats.total_requests,
+                            api_stats.rate_limited_429,
+                            api_stats.error_count,
+                            api_stats.last_latency_ms
+                        ));
                 });
             },
         );

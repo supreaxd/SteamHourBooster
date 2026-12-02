@@ -70,6 +70,9 @@ pub struct SteamBoosterApp {
     resize_hook_installed: bool,
     last_auto_switch_check: Instant,
     last_ram_cleanup: Instant,
+    last_sched_check: Instant,
+    last_sched_consolidate_day: Option<String>,
+    last_sched_autosell_day: Option<String>,
     was_minimized: bool,
     start_minimized_countdown: u8,
     sidebar_accounts_expanded: bool,
@@ -139,6 +142,83 @@ impl SteamBoosterApp {
         let updater = crate::updater::UpdateManager::new();
         crate::updater::check_for_updates(updater.state.clone(), config.settings.github_repo.clone());
 
+        // Fetch live currency conversion rates once on startup
+        crate::steam::get_runtime().spawn(async move {
+            crate::inventory::refresh_exchange_rates_async().await;
+        });
+
+        // Startup Auto-Sync: After 30s (configurable), refresh every account's inventory with a 5s stagger between accounts
+        if config.settings.auto_refresh_inventories_on_launch {
+            let sync_accounts = runtime_accounts.clone();
+            let sync_settings = config.settings.clone();
+            let sync_ctx = cc.egui_ctx.clone();
+            crate::steam::get_runtime().spawn(async move {
+                let initial_delay = sync_settings.startup_inventory_delay_secs.max(1);
+                let stagger_secs = sync_settings.startup_inventory_stagger_secs.max(1);
+                tokio::time::sleep(Duration::from_secs(initial_delay)).await;
+
+                let mut targets = Vec::new();
+                for arc in &sync_accounts {
+                    if let Ok(a) = arc.lock() {
+                        if a.steam_id != 0 {
+                            let eff_proxy = crate::inventory::pick_effective_proxy(
+                                a.proxy.as_deref(),
+                                a.backup_proxy.as_deref(),
+                                &sync_settings,
+                            );
+                            targets.push((
+                                a.username.clone(),
+                                a.steam_id,
+                                eff_proxy,
+                                a.refresh_token.clone(),
+                            ));
+                        }
+                    }
+                }
+
+                if targets.is_empty() {
+                    return;
+                }
+                let total = targets.len();
+                logger::log_info(&format!(
+                    "🔄 [Startup Auto-Sync] Refreshing {} account inventories ({}s delay elapsed, {}s gap between accounts)...",
+                    total, initial_delay, stagger_secs
+                ));
+
+                for (idx, (uname, sid, proxy, tok)) in targets.into_iter().enumerate() {
+                    logger::log_info(&format!(
+                        "🔄 [Startup Auto-Sync {}/{}] Fetching inventory for {} (SteamID {})...",
+                        idx + 1,
+                        total,
+                        uname,
+                        sid
+                    ));
+                    let _ = crate::inventory::fetch_detailed_inventory(sid, proxy.clone()).await;
+                    let drops = crate::inventory::fetch_active_drops(sid, proxy.clone()).await;
+                    if !drops.is_empty() {
+                        crate::inventory::set_cached_active_drops(sid, drops);
+                    }
+                    let latest_cfg = crate::data::get_global_settings();
+                    if latest_cfg.auto_accept_incoming_gifts && tok.is_some() {
+                        let api_k = if latest_cfg.steam_web_api_key.trim().is_empty() {
+                            None
+                        } else {
+                            Some(latest_cfg.steam_web_api_key.clone())
+                        };
+                        let _ = crate::inventory::fetch_and_accept_gift_offers(&uname, tok, proxy.clone(), api_k).await;
+                    }
+                    sync_ctx.request_repaint();
+                    if idx + 1 < total {
+                        tokio::time::sleep(Duration::from_secs(stagger_secs)).await;
+                    }
+                }
+                logger::log_success(&format!(
+                    "✅ [Startup Auto-Sync] Completed staggered inventory refresh for {} account(s).",
+                    total
+                ));
+            });
+        }
+
         Self {
             config,
             active_tab: NavTab::Dashboard,
@@ -171,6 +251,9 @@ impl SteamBoosterApp {
             resize_hook_installed: false,
             last_auto_switch_check: Instant::now(),
             last_ram_cleanup: Instant::now(),
+            last_sched_check: Instant::now(),
+            last_sched_consolidate_day: None,
+            last_sched_autosell_day: None,
             was_minimized: false,
             start_minimized_countdown: if start_minimized { 2 } else { 0 },
             sidebar_accounts_expanded: true,
@@ -261,17 +344,19 @@ impl SteamBoosterApp {
                     }
                 }
 
-                // If games were removed, find the next game in active drops not yet in games
+                // Smart Drop Scheduler: prefer games with fewest remaining card drops (>= 1) to finish badges fastest
                 if modified {
-                    for drop in &cached_drops {
-                        if drop.remaining_cards > 0 && !games.iter().any(|g| g.app_id == drop.app_id) {
-                            logger::log_success(&format!(
-                                "[Auto-Switch] [{}] Automatically switched to '{}' (AppID: {}, {} cards left)",
-                                username, drop.name, drop.app_id, drop.remaining_cards
-                            ));
-                            games.push(crate::data::GameEntry::new(drop.app_id, drop.name.clone()));
-                            break;
-                        }
+                    let mut eligible_drops: Vec<_> = cached_drops
+                        .iter()
+                        .filter(|d| d.remaining_cards > 0 && !games.iter().any(|g| g.app_id == d.app_id))
+                        .collect();
+                    eligible_drops.sort_by_key(|d| d.remaining_cards);
+                    if let Some(drop) = eligible_drops.first() {
+                        logger::log_success(&format!(
+                            "[Smart Auto-Switch] [{}] Switched to '{}' (AppID: {}, {} cards left)",
+                            username, drop.name, drop.app_id, drop.remaining_cards
+                        ));
+                        games.push(crate::data::GameEntry::new(drop.app_id, drop.name.clone()));
                     }
 
                     let (acc_id, title, persona, afk) = {
@@ -283,6 +368,124 @@ impl SteamBoosterApp {
                     // Hot-reload presence for the running task
                     steam::update_presence(acc_id, games, title, persona, afk);
                 }
+            }
+        }
+    }
+
+    /// Runs scheduled daily consolidation / smart auto-sell tasks when their configured hour hits.
+    fn check_scheduled_automation(&mut self) {
+        if self.last_sched_check.elapsed() < Duration::from_secs(45) {
+            return;
+        }
+        self.last_sched_check = Instant::now();
+
+        let now = chrono::Local::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        let hour = chrono::Timelike::hour(&now) as u8;
+
+        let settings = self.config.settings.clone();
+        if settings.scheduled_consolidate_enabled
+            && hour == settings.scheduled_consolidate_hour
+            && settings.auto_send_main_steam_id != 0
+            && self.last_sched_consolidate_day.as_deref() != Some(&today)
+        {
+            self.last_sched_consolidate_day = Some(today.clone());
+            let target_sid = settings.auto_send_main_steam_id;
+            let trade_url = if settings.auto_send_main_trade_url.trim().is_empty() {
+                None
+            } else {
+                Some(settings.auto_send_main_trade_url.trim().to_string())
+            };
+            let rt_accs: Vec<_> = self
+                .runtime_accounts
+                .iter()
+                .filter_map(|arc| {
+                    arc.lock().ok().and_then(|a| {
+                        if a.steam_id != 0 && a.steam_id != target_sid && a.refresh_token.is_some() {
+                            Some((
+                                a.username.clone(),
+                                a.steam_id,
+                                a.refresh_token.clone(),
+                                crate::inventory::pick_effective_proxy(a.proxy.as_deref(), a.backup_proxy.as_deref(), &settings),
+                                a.identity_secret.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+
+            if !rt_accs.is_empty() {
+                logger::log_info(&format!(
+                    "⏰ [Scheduled Automation] Running scheduled consolidation ({}:00) for {} alt account(s)...",
+                    hour,
+                    rt_accs.len()
+                ));
+                let sched_settings = settings.clone();
+                crate::steam::get_runtime().spawn(async move {
+                    for (uname, sid, tok, prx, id_sec) in rt_accs {
+                        let inv = crate::inventory::fetch_detailed_inventory(sid, prx.clone()).await;
+                        let items: Vec<_> = inv
+                            .into_iter()
+                            .filter(|it| crate::trade_rules::is_item_allowed_for_trade(it, &sched_settings))
+                            .collect();
+                        if !items.is_empty() {
+                            let _ = crate::inventory::execute_consolidate_trade_chunked(
+                                uname,
+                                format!("Main ({})", target_sid),
+                                target_sid,
+                                trade_url.clone(),
+                                items,
+                                tok,
+                                prx,
+                                id_sec,
+                                sched_settings.trade_chunk_size,
+                                Some(&sched_settings),
+                            )
+                            .await;
+                        }
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                });
+            }
+        }
+
+        if settings.scheduled_autosell_enabled
+            && hour == settings.scheduled_autosell_hour
+            && self.last_sched_autosell_day.as_deref() != Some(&today)
+        {
+            self.last_sched_autosell_day = Some(today);
+            let sell_accs: Vec<_> = self
+                .runtime_accounts
+                .iter()
+                .filter_map(|arc| {
+                    arc.lock().ok().and_then(|a| {
+                        if a.steam_id != 0 && a.refresh_token.is_some() {
+                            Some((
+                                a.refresh_token.clone(),
+                                a.steam_id,
+                                crate::inventory::pick_effective_proxy(a.proxy.as_deref(), a.backup_proxy.as_deref(), &settings),
+                                a.identity_secret.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+
+            if !sell_accs.is_empty() {
+                logger::log_info(&format!(
+                    "⏰ [Scheduled Automation] Running scheduled Smart Auto-Sell ({}:00)...",
+                    hour
+                ));
+                crate::steam::get_runtime().spawn(async move {
+                    for (tok, sid, prx, id_sec) in sell_accs {
+                        let _ = crate::inventory::run_smart_auto_sell_for_account(tok, sid, prx, id_sec, &settings).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                });
             }
         }
     }
@@ -630,9 +833,10 @@ impl eframe::App for SteamBoosterApp {
 
         let strings = get_strings(self.config.settings.language);
 
-        // Periodic state synchronization and auto-switch check
+        // Periodic state synchronization, smart drop switch, and scheduled automation
         self.sync_from_runtime();
         self.check_auto_switch_drops();
+        self.check_scheduled_automation();
 
         if is_minimized {
             ctx.request_repaint_after(Duration::from_millis(1500));
@@ -865,13 +1069,15 @@ impl eframe::App for SteamBoosterApp {
                     );
                 }
                 NavTab::Inventory => {
+                    let colors_copy = self.config.settings.custom_colors.clone();
+                    let tm_copy = self.config.settings.theme_mode;
                     self.inventory_view.draw(
                         ui,
                         &self.runtime_accounts,
                         &self.global_search,
-                        &mut self.config.settings.sell_custom_offset,
-                        &self.config.settings.custom_colors,
-                        self.config.settings.theme_mode,
+                        &mut self.config.settings,
+                        &colors_copy,
+                        tm_copy,
                         &strings,
                         &mut self.show_sell_modal,
                         &mut self.modal_selected_items,

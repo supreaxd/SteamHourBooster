@@ -20,6 +20,8 @@ pub struct AccountsView {
     pub is_refreshing_owned_games: Arc<std::sync::atomic::AtomicBool>,
     pub refreshed_owned_games: Arc<Mutex<Option<(u64, Vec<GameEntry>)>>>,
     pub pending_delete_account: Option<(u64, String)>,
+    pub is_testing_proxy: Arc<std::sync::atomic::AtomicBool>,
+    pub proxy_test_result: Arc<Mutex<Option<(bool, String)>>>,
 }
 
 impl AccountsView {
@@ -38,6 +40,8 @@ impl AccountsView {
             is_refreshing_owned_games: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             refreshed_owned_games: Arc::new(Mutex::new(None)),
             pending_delete_account: None,
+            is_testing_proxy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            proxy_test_result: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -85,23 +89,77 @@ impl AccountsView {
                             ui.label(RichText::new("💡 Auto tags: (hours) for hours, (games) for count, (time) for HH:MM. Refreshes every 10 min.").font(FontId::proportional(10.5)).color(Color32::from_rgb(120, 160, 210)));
                             ui.add_space(4.0);
 
-                            ui.label(RichText::new("Steam Persona State:").font(FontId::proportional(12.0)));
+                            ui.label(RichText::new(strings.pick("Steam Persona State:", "Steam Profil Durumu:", "Статус профиля Steam:")).font(FontId::proportional(12.0)));
                             let avail_w = ui.available_width() - 4.0;
                             egui::ComboBox::from_id_salt("edit_persona_combo")
-                                .selected_text(acc.persona_state.label())
+                                .selected_text(acc.persona_state.localized_label(strings.lang))
                                 .width(avail_w)
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Online, PersonaState::Online.label());
-                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Invisible, PersonaState::Invisible.label());
-                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Away, PersonaState::Away.label());
-                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Busy, PersonaState::Busy.label());
+                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Online, PersonaState::Online.localized_label(strings.lang));
+                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Invisible, PersonaState::Invisible.localized_label(strings.lang));
+                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Away, PersonaState::Away.localized_label(strings.lang));
+                                    ui.selectable_value(&mut acc.persona_state, PersonaState::Busy, PersonaState::Busy.localized_label(strings.lang));
                                 });
                             ui.add_space(4.0);
 
-                            ui.label(RichText::new("Proxy (SOCKS5 / HTTP):").font(FontId::proportional(12.0)));
-                            let mut proxy_str = acc.proxy.clone().unwrap_or_default();
-                            if ui.add(egui::TextEdit::singleline(&mut proxy_str).hint_text("socks5://127.0.0.1:1080").desired_width(f32::INFINITY)).changed() {
-                                acc.proxy = if proxy_str.trim().is_empty() { None } else { Some(proxy_str.trim().to_string()) };
+                            ui.label(RichText::new(strings.pick("Primary Proxy (SOCKS5 / HTTP):", "Birincil Proxy (SOCKS5 / HTTP):", "Основной прокси (SOCKS5 / HTTP):")).font(FontId::proportional(12.0)));
+                            let testing_proxy = self.is_testing_proxy.load(std::sync::atomic::Ordering::SeqCst);
+                            ui.horizontal(|ui| {
+                                let mut proxy_str = acc.proxy.clone().unwrap_or_default();
+                                if ui.add(egui::TextEdit::singleline(&mut proxy_str).hint_text("socks5://127.0.0.1:1080").desired_width((ui.available_width() - 95.0).max(120.0))).changed() {
+                                    acc.proxy = if proxy_str.trim().is_empty() { None } else { Some(proxy_str.trim().to_string()) };
+                                }
+                                if ui.button(if testing_proxy { "⏳" } else { strings.pick("🔌 Test", "🔌 Test Et", "🔌 Тест") }).clicked() && !testing_proxy {
+                                    let flag = self.is_testing_proxy.clone();
+                                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let res_arc = self.proxy_test_result.clone();
+                                    let prx = acc.proxy.clone();
+                                    let ctx_c = ui.ctx().clone();
+                                    crate::steam::get_runtime().spawn(async move {
+                                        let outcome = match crate::inventory::test_proxy_connection(prx).await {
+                                            Ok((ms, ip)) => (true, format!("🟢 {}ms · IP: {}", ms, ip)),
+                                            Err(e) => (false, format!("🔴 {}", e)),
+                                        };
+                                        if let Ok(mut g) = res_arc.lock() {
+                                            *g = Some(outcome);
+                                        }
+                                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(strings.pick("Backup Proxy (Auto-Failover):", "Yedek Proxy (Otomatik Geçiş):", "Резервный прокси:")).font(FontId::proportional(12.0)));
+                            ui.horizontal(|ui| {
+                                let mut b_str = acc.backup_proxy.clone().unwrap_or_default();
+                                if ui.add(egui::TextEdit::singleline(&mut b_str).hint_text("http://user:pass@ip:port").desired_width((ui.available_width() - 95.0).max(120.0))).changed() {
+                                    acc.backup_proxy = if b_str.trim().is_empty() { None } else { Some(b_str.trim().to_string()) };
+                                }
+                                if ui.button(strings.pick("🔌 Test 2", "🔌 Yedek Test", "🔌 Тест 2")).clicked() && !testing_proxy {
+                                    let flag = self.is_testing_proxy.clone();
+                                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let res_arc = self.proxy_test_result.clone();
+                                    let prx = acc.backup_proxy.clone();
+                                    let ctx_c = ui.ctx().clone();
+                                    crate::steam::get_runtime().spawn(async move {
+                                        let outcome = match crate::inventory::test_proxy_connection(prx).await {
+                                            Ok((ms, ip)) => (true, format!("🟢 [Backup] {}ms · IP: {}", ms, ip)),
+                                            Err(e) => (false, format!("🔴 [Backup] {}", e)),
+                                        };
+                                        if let Ok(mut g) = res_arc.lock() {
+                                            *g = Some(outcome);
+                                        }
+                                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            });
+                            if let Ok(g) = self.proxy_test_result.lock() {
+                                if let Some((ok, ref msg)) = *g {
+                                    let c = if ok { Color32::from_rgb(90, 225, 135) } else { Color32::from_rgb(255, 105, 105) };
+                                    ui.label(RichText::new(msg).font(FontId::proportional(11.0)).color(c));
+                                }
                             }
                         });
 
@@ -151,9 +209,10 @@ impl AccountsView {
                         ui.label(RichText::new("No games added yet. Use store search, manual AppID, or the library list below.").font(FontId::proportional(11.5)).color(Color32::from_rgb(130, 150, 175)));
                     } else {
                         egui::Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 180))
-                            .rounding(Rounding::same(6.0))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)))
+                            .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 185))
+                            .rounding(Rounding::same(8.0))
+                            .stroke(Stroke::NONE)
+                            .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(0, 0, 0, 70)))
                             .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                             .show(ui, |ui| {
                                 ScrollArea::vertical()
@@ -196,6 +255,38 @@ impl AccountsView {
                                     }
                                 });
                             });
+                    }
+
+                    ui.add_space(8.0);
+
+                    // Scheduled Secondary Game Profile Preset
+                    ui.checkbox(
+                        &mut acc.game_preset_enabled,
+                        strings.pick(
+                            "🕒 Enable Scheduled Secondary Game Profile Preset",
+                            "🕒 Saatlik İkincil Oyun Profili Presetini Etkinleştir",
+                            "🕒 Включить расписание второго профиля игр",
+                        ),
+                    );
+                    if acc.game_preset_enabled {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(strings.pick("Preset Start:", "Başlangıç Saati:", "Начало:")).font(FontId::proportional(11.0)));
+                            ui.add(egui::DragValue::new(&mut acc.preset_start_hour).range(0..=23).suffix(":00"));
+                            ui.label(RichText::new(strings.pick("Preset End:", "Bitiş Saati:", "Конец:")).font(FontId::proportional(11.0)));
+                            ui.add(egui::DragValue::new(&mut acc.preset_end_hour).range(0..=23).suffix(":00"));
+                            if ui.button(strings.pick("📋 Copy Current Games -> Preset", "📋 Mevcut Oyunları Presete Kopyala", "📋 Копировать текущие в пресет")).clicked() {
+                                acc.preset_games = acc.games.clone();
+                            }
+                            if !acc.preset_games.is_empty() && ui.button(strings.pick("✕ Clear Preset", "✕ Temizle", "✕ Очистить")).clicked() {
+                                acc.preset_games.clear();
+                            }
+                        });
+                        let preset_names: String = if acc.preset_games.is_empty() {
+                            strings.pick("No preset games copied yet.", "Henüz preset oyunu yok.", "Игры пресета не выбраны.").to_string()
+                        } else {
+                            acc.preset_games.iter().map(|g| format!("{} ({})", g.name, g.app_id)).collect::<Vec<_>>().join(", ")
+                        };
+                        ui.label(RichText::new(preset_names).font(FontId::proportional(10.5)).color(Color32::from_rgb(130, 155, 185)));
                     }
 
                     ui.add_space(8.0);
@@ -427,9 +518,10 @@ impl AccountsView {
                             .collect();
 
                         egui::Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(15, 20, 28, 200))
-                            .rounding(Rounding::same(6.0))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 12)))
+                            .fill(Color32::from_rgba_unmultiplied(15, 20, 28, 205))
+                            .rounding(Rounding::same(8.0))
+                            .stroke(Stroke::NONE)
+                            .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(0, 0, 0, 65)))
                             .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                             .show(ui, |ui| {
                                 ScrollArea::vertical()
@@ -590,7 +682,7 @@ impl AccountsView {
         let mut to_edit_acc: Option<Account> = None;
 
         ScrollArea::vertical().id_salt("accounts_list_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            for acc in accounts.iter() {
+            for acc in accounts.iter_mut() {
                 // Find matching runtime account status
                 let runtime_arc = runtime_accounts.iter().find(|ra| ra.lock().unwrap().id == acc.id).cloned();
                 let status = runtime_arc.as_ref().map(|ra| ra.lock().unwrap().status.clone()).unwrap_or(acc.status.clone());
@@ -652,10 +744,11 @@ impl AccountsView {
                         };
 
                         egui::Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(16, 24, 20, 190))
+                            .fill(Color32::from_rgba_unmultiplied(16, 24, 20, 195))
                             .rounding(Rounding::same(12.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 3.5))
-                            .stroke(Stroke::new(1.0_f32, border_color))
+                            .stroke(Stroke::NONE)
+                            .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(border_color.r(), border_color.g(), border_color.b(), 60)))
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("● {}", status_text)).font(FontId::proportional(11.5)).color(text_color).strong());
                             });
@@ -664,6 +757,33 @@ impl AccountsView {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(RichText::new(strings.btn_delete).font(FontId::proportional(12.0))).clicked() {
                                 self.pending_delete_account = Some((acc.id, acc.username.clone()));
+                            }
+                            let api_key = crate::data::get_global_settings().steam_web_api_key;
+                            if acc.steam_id != 0 && !api_key.trim().is_empty() {
+                                if ui
+                                    .button(RichText::new(strings.pick("🛡 Ban Check", "🛡 Ban Tara", "🛡 Бан-чек")).font(FontId::proportional(11.0)))
+                                    .on_hover_text(strings.pick("Verify VAC & Community/Trade ban status via Steam Web API", "Steam Web API üzerinden VAC / Ban durumunu doğrula", "Проверить VAC и баны через Steam Web API"))
+                                    .clicked()
+                                {
+                                    match crate::account_health::check_steam_bans(acc.steam_id, api_key.trim()) {
+                                        Ok((vac, trade)) => {
+                                            acc.vac_banned = vac;
+                                            acc.trade_banned = trade;
+                                            acc.health_last_checked = Some(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
+                                            if let Some(ref ra) = runtime_arc {
+                                                if let Ok(mut rt) = ra.lock() {
+                                                    rt.vac_banned = vac;
+                                                    rt.trade_banned = trade;
+                                                }
+                                            }
+                                            crate::logger::log_info(&format!("🛡 [{}] Ban Check: VAC={}, Trade/Comm={}", acc.username, vac, trade));
+                                            save_needed = true;
+                                        }
+                                        Err(e) => {
+                                            crate::logger::log_warn(&format!("🛡 [{}] Ban Check failed: {}", acc.username, e));
+                                        }
+                                    }
+                                }
                             }
 
                             if let Some(ref ra) = runtime_arc {

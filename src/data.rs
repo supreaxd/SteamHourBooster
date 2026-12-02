@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use crate::i18n::Language;
 use crate::crypto::{decrypt_string, encrypt_string};
 
@@ -100,12 +100,78 @@ impl<'de> Deserialize<'de> for ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DisplayCurrency {
+    #[default]
+    Usd,
+    Try,
+    Eur,
+    Rub,
+    Gbp,
+}
+
+impl DisplayCurrency {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            DisplayCurrency::Usd => "$",
+            DisplayCurrency::Try => "₺",
+            DisplayCurrency::Eur => "€",
+            DisplayCurrency::Rub => "₽",
+            DisplayCurrency::Gbp => "£",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            DisplayCurrency::Usd => "USD",
+            DisplayCurrency::Try => "TRY",
+            DisplayCurrency::Eur => "EUR",
+            DisplayCurrency::Rub => "RUB",
+            DisplayCurrency::Gbp => "GBP",
+        }
+    }
+
+    pub fn format_usd(self, usd: f64) -> String {
+        let converted = convert_usd_to(usd, self);
+        format!("{}{:.2}", self.symbol(), converted)
+    }
+}
+
+static EXCHANGE_RATES: OnceLock<Mutex<[f64; 5]>> = OnceLock::new();
+
+fn exchange_rate_store() -> &'static Mutex<[f64; 5]> {
+    // Fallback rates [USD, TRY, EUR, RUB, GBP]; updated asynchronously when fetched live
+    EXCHANGE_RATES.get_or_init(|| Mutex::new([1.0, 35.0, 0.93, 98.0, 0.79]))
+}
+
+pub fn update_exchange_rates(try_r: f64, eur_r: f64, rub_r: f64, gbp_r: f64) {
+    if let Ok(mut g) = exchange_rate_store().lock() {
+        if try_r > 1.0 && try_r < 200.0 { g[1] = try_r; }
+        if eur_r > 0.2 && eur_r < 5.0 { g[2] = eur_r; }
+        if rub_r > 5.0 && rub_r < 500.0 { g[3] = rub_r; }
+        if gbp_r > 0.2 && gbp_r < 5.0 { g[4] = gbp_r; }
+    }
+}
+
+pub fn convert_usd_to(usd: f64, currency: DisplayCurrency) -> f64 {
+    let rates = exchange_rate_store().lock().map(|g| *g).unwrap_or([1.0, 35.0, 0.93, 98.0, 0.79]);
+    let mult = match currency {
+        DisplayCurrency::Usd => rates[0],
+        DisplayCurrency::Try => rates[1],
+        DisplayCurrency::Eur => rates[2],
+        DisplayCurrency::Rub => rates[3],
+        DisplayCurrency::Gbp => rates[4],
+    };
+    usd * mult
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SellStrategy {
     #[default]
-    Undercut,    // En düşük listelemenin altına kır (-0.01)
-    QuickSell,   // En düşük alış siparişi / Instant Sell
-    MarketPrice, // Normal / Medyan Pazar Fiyatı
-    CustomOffset,// Özel / Manuel Ofset
+    Undercut,        // En düşük listelemenin altına kır (-0.01)
+    QuickSell,       // Hızlı indirimli satış (-%8)
+    MarketPrice,     // Normal / Medyan Pazar Fiyatı
+    CustomOffset,    // Özel / Manuel Ofset
+    HighestBuyOrder, // Anlık En Yüksek Alım Emrinden Sat (Buy Order)
 }
 
 impl SellStrategy {
@@ -115,6 +181,7 @@ impl SellStrategy {
             SellStrategy::QuickSell => (market_price * 0.92).max(0.03),
             SellStrategy::MarketPrice => market_price.max(0.03),
             SellStrategy::CustomOffset => (market_price + custom_offset).max(0.03),
+            SellStrategy::HighestBuyOrder => (market_price * 0.88).max(0.03),
         }
     }
 }
@@ -293,11 +360,23 @@ impl PersonaState {
 
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
-        match self {
-            PersonaState::Online => "🟢 Online",
-            PersonaState::Invisible => "👻 Invisible",
-            PersonaState::Away => "🟡 Away",
-            PersonaState::Busy => "🔴 Busy",
+        self.localized_label(Language::English)
+    }
+
+    pub fn localized_label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (PersonaState::Online, Language::English) => "🟢 Online",
+            (PersonaState::Online, Language::Turkish) => "🟢 Çevrimiçi",
+            (PersonaState::Online, Language::Russian) => "🟢 В сети",
+            (PersonaState::Invisible, Language::English) => "👻 Invisible (Offline)",
+            (PersonaState::Invisible, Language::Turkish) => "👻 Görünmez (Çevrimdışı)",
+            (PersonaState::Invisible, Language::Russian) => "👻 Невидимый (Офлайн)",
+            (PersonaState::Away, Language::English) => "🟡 Away",
+            (PersonaState::Away, Language::Turkish) => "🟡 Uzakta",
+            (PersonaState::Away, Language::Russian) => "🟡 Нет на месте",
+            (PersonaState::Busy, Language::English) => "🔴 Busy",
+            (PersonaState::Busy, Language::Turkish) => "🔴 Meşgul",
+            (PersonaState::Busy, Language::Russian) => "🔴 Занят",
         }
     }
 }
@@ -381,6 +460,16 @@ pub struct Account {
     #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
+    pub backup_proxy: Option<String>,
+    #[serde(default)]
+    pub game_preset_enabled: bool,
+    #[serde(default)]
+    pub preset_games: Vec<GameEntry>,
+    #[serde(default = "default_preset_start")]
+    pub preset_start_hour: u8,
+    #[serde(default = "default_preset_end")]
+    pub preset_end_hour: u8,
+    #[serde(default)]
     pub steam_id: u64,
     #[serde(default)]
     pub avatar_url: Option<String>,
@@ -422,6 +511,11 @@ impl Account {
             hours_boosted: 0.0,
             afk_reply_custom: None,
             proxy: None,
+            backup_proxy: None,
+            game_preset_enabled: false,
+            preset_games: Vec::new(),
+            preset_start_hour: default_preset_start(),
+            preset_end_hour: default_preset_end(),
             steam_id: 0,
             avatar_url: None,
             persona_name: None,
@@ -564,7 +658,117 @@ pub struct AppSettings {
     #[serde(default = "default_auto_sell_threshold")]
     pub auto_sell_threshold: f64,
     #[serde(default = "default_true")]
+    pub auto_sell_cards_only: bool,
+    #[serde(default)]
+    pub auto_sell_duplicates_only: bool,
+    #[serde(default)]
+    pub auto_sell_game_filter: String,
+    #[serde(default = "default_auto_sell_daily_limit")]
+    pub auto_sell_daily_limit: u32,
+    #[serde(default = "default_true")]
     pub account_health_check_enabled: bool,
+    #[serde(default = "default_telegram_card_template")]
+    pub telegram_card_template: String,
+    #[serde(default = "default_discord_card_template")]
+    pub discord_card_template: String,
+    // --- Trade Chunking, Whitelist/Blacklist & Duplicate Catcher ---
+    #[serde(default = "default_trade_chunk_size")]
+    pub trade_chunk_size: usize,
+    #[serde(default = "default_trade_keep_min_copies")]
+    pub trade_keep_min_copies: usize,
+    #[serde(default)]
+    pub locked_market_hash_names: Vec<String>,
+    #[serde(default)]
+    pub locked_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub whitelist_enabled: bool,
+    #[serde(default)]
+    pub whitelist_market_hash_names: Vec<String>,
+    // --- Startup Auto-Sync, Auto-Accept, Currency, Proxy Pool & Scheduled Automation ---
+    #[serde(default = "default_true")]
+    pub auto_refresh_inventories_on_launch: bool,
+    #[serde(default = "default_startup_delay_secs")]
+    pub startup_inventory_delay_secs: u64,
+    #[serde(default = "default_startup_stagger_secs")]
+    pub startup_inventory_stagger_secs: u64,
+    #[serde(default)]
+    pub display_currency: DisplayCurrency,
+    #[serde(default)]
+    pub auto_accept_incoming_gifts: bool,
+    #[serde(default)]
+    pub proxy_pool: Vec<String>,
+    #[serde(default = "default_true")]
+    pub proxy_failover_enabled: bool,
+    #[serde(default)]
+    pub steam_web_api_key: String,
+    #[serde(default)]
+    pub scheduled_consolidate_enabled: bool,
+    #[serde(default = "default_sched_consolidate_hour")]
+    pub scheduled_consolidate_hour: u8,
+    #[serde(default)]
+    pub scheduled_autosell_enabled: bool,
+    #[serde(default = "default_sched_autosell_hour")]
+    pub scheduled_autosell_hour: u8,
+}
+
+fn default_startup_delay_secs() -> u64 {
+    30
+}
+
+fn default_startup_stagger_secs() -> u64 {
+    12
+}
+
+fn default_sched_consolidate_hour() -> u8 {
+    3
+}
+
+fn default_sched_autosell_hour() -> u8 {
+    4
+}
+
+fn default_trade_chunk_size() -> usize {
+    50
+}
+
+fn default_trade_keep_min_copies() -> usize {
+    1
+}
+
+fn default_preset_start() -> u8 {
+    22
+}
+
+fn default_preset_end() -> u8 {
+    6
+}
+
+fn default_auto_sell_daily_limit() -> u32 {
+    50
+}
+
+fn default_telegram_card_template() -> String {
+    "🃏 Card Drop!\nAccount: {account}\nGame: {game}\nCard: {card}\nPrice: {price}\nTotal Profit: {total_profit}".to_string()
+}
+
+fn default_discord_card_template() -> String {
+    "🃏 **{account}** dropped **{card}** in *{game}* ({price}) · Profit: {total_profit}".to_string()
+}
+
+pub fn format_notification_template(
+    template: &str,
+    account: &str,
+    game: &str,
+    card: &str,
+    price: &str,
+    total_profit: &str,
+) -> String {
+    template
+        .replace("{account}", account)
+        .replace("{game}", game)
+        .replace("{card}", card)
+        .replace("{price}", price)
+        .replace("{total_profit}", total_profit)
 }
 
 fn default_github_repo() -> String {
@@ -680,8 +884,68 @@ impl Default for AppSettings {
             price_history_enabled: true,
             auto_sell_enabled: false,
             auto_sell_threshold: default_auto_sell_threshold(),
+            auto_sell_cards_only: true,
+            auto_sell_duplicates_only: false,
+            auto_sell_game_filter: String::new(),
+            auto_sell_daily_limit: default_auto_sell_daily_limit(),
             account_health_check_enabled: true,
+            telegram_card_template: default_telegram_card_template(),
+            discord_card_template: default_discord_card_template(),
+            trade_chunk_size: default_trade_chunk_size(),
+            trade_keep_min_copies: default_trade_keep_min_copies(),
+            locked_market_hash_names: Vec::new(),
+            locked_asset_ids: Vec::new(),
+            whitelist_enabled: false,
+            whitelist_market_hash_names: Vec::new(),
+            auto_refresh_inventories_on_launch: true,
+            startup_inventory_delay_secs: default_startup_delay_secs(),
+            startup_inventory_stagger_secs: default_startup_stagger_secs(),
+            display_currency: DisplayCurrency::Usd,
+            auto_accept_incoming_gifts: false,
+            proxy_pool: Vec::new(),
+            proxy_failover_enabled: true,
+            steam_web_api_key: String::new(),
+            scheduled_consolidate_enabled: false,
+            scheduled_consolidate_hour: default_sched_consolidate_hour(),
+            scheduled_autosell_enabled: false,
+            scheduled_autosell_hour: default_sched_autosell_hour(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TradeHistoryEntry {
+    pub timestamp: String,
+    pub source_username: String,
+    pub target_username: String,
+    pub item_count: usize,
+    pub status: String,
+    pub message: String,
+}
+
+static TRADE_HISTORY: OnceLock<Mutex<Vec<TradeHistoryEntry>>> = OnceLock::new();
+
+fn trade_history_store() -> &'static Mutex<Vec<TradeHistoryEntry>> {
+    TRADE_HISTORY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn record_trade_history(entry: TradeHistoryEntry) {
+    if let Ok(mut list) = trade_history_store().lock() {
+        list.push(entry);
+        if list.len() > 150 {
+            let drain = list.len() - 150;
+            list.drain(0..drain);
+        }
+    }
+}
+
+pub fn get_trade_history() -> Vec<TradeHistoryEntry> {
+    trade_history_store().lock().map(|l| l.clone()).unwrap_or_default()
+}
+
+pub fn clear_trade_history() {
+    if let Ok(mut list) = trade_history_store().lock() {
+        list.clear();
     }
 }
 
@@ -690,6 +954,8 @@ pub struct AppConfig {
     pub accounts: Vec<Account>,
     #[serde(default)]
     pub settings: AppSettings,
+    #[serde(default)]
+    pub trade_history: Vec<TradeHistoryEntry>,
 }
 
 impl AppConfig {
@@ -726,6 +992,13 @@ impl AppConfig {
                         }
                     }
                     update_global_settings(&config.settings);
+                    if !config.trade_history.is_empty() {
+                        if let Ok(mut th) = trade_history_store().lock() {
+                            if th.is_empty() {
+                                *th = config.trade_history.clone();
+                            }
+                        }
+                    }
                     return config;
                 }
             }
@@ -748,6 +1021,7 @@ impl AppConfig {
         let mut to_save = AppConfig {
             accounts: self.accounts.clone(),
             settings: self.settings.clone(),
+            trade_history: get_trade_history(),
         };
 
         to_save.settings.encrypt_credentials = true;

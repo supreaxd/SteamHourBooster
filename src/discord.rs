@@ -26,15 +26,23 @@ impl DiscordNotifier {
         if !self.notify_cards || self.webhook_url.is_empty() {
             return;
         }
+        let settings = crate::data::get_global_settings();
+        let tpl = if settings.discord_card_template.trim().is_empty() {
+            "🃏 **{account}** dropped **{card}** in *{game}* ({price})"
+        } else {
+            settings.discord_card_template.as_str()
+        };
+        let description = crate::data::format_notification_template(tpl, username, game_name, card_name, price, price);
         let payload = serde_json::json!({
             "embeds": [{
-                "title": "🃏 Kart Düştü!",
+                "title": "🃏 Card Drop",
+                "description": description,
                 "color": 0x5865F2,
                 "fields": [
-                    {"name": "Hesap", "value": username, "inline": true},
-                    {"name": "Oyun", "value": game_name, "inline": true},
-                    {"name": "Kart", "value": card_name, "inline": true},
-                    {"name": "Fiyat", "value": price, "inline": true},
+                    {"name": "Account", "value": username, "inline": true},
+                    {"name": "Game", "value": game_name, "inline": true},
+                    {"name": "Card", "value": card_name, "inline": true},
+                    {"name": "Price", "value": price, "inline": true},
                 ],
                 "footer": {"text": "SupBooster"},
                 "timestamp": chrono::Utc::now().to_rfc3339(),
@@ -128,7 +136,7 @@ fn get_notifier_guard() -> Option<std::sync::MutexGuard<'static, Option<DiscordN
 }
 
 pub fn notify_card_drop(username: &str, game_name: &str, card_name: &str, price: &str) {
-    if let Some(mut guard) = get_notifier_guard() {
+    if let Some(guard) = get_notifier_guard() {
         if let Some(ref notifier) = *guard {
             notifier.notify_card_drop(username, game_name, card_name, price);
         }
@@ -136,7 +144,7 @@ pub fn notify_card_drop(username: &str, game_name: &str, card_name: &str, price:
 }
 
 pub fn notify_error(username: &str, error: &str) {
-    if let Some(mut guard) = get_notifier_guard() {
+    if let Some(guard) = get_notifier_guard() {
         if let Some(ref notifier) = *guard {
             notifier.notify_error(username, error);
         }
@@ -144,7 +152,7 @@ pub fn notify_error(username: &str, error: &str) {
 }
 
 pub fn notify_status_change(username: &str, status: &AccountStatus) {
-    if let Some(mut guard) = get_notifier_guard() {
+    if let Some(guard) = get_notifier_guard() {
         if let Some(ref notifier) = *guard {
             notifier.notify_status_change(username, status);
         }

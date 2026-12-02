@@ -330,8 +330,40 @@ fn clean_html_entities(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
+static INVENTORY_FETCH_GATE: OnceLock<tokio::sync::Mutex<Instant>> = OnceLock::new();
+
+async fn pace_inventory_request(min_spacing: Duration) {
+    let gate = INVENTORY_FETCH_GATE.get_or_init(|| tokio::sync::Mutex::new(Instant::now() - Duration::from_secs(10)));
+    let mut last = gate.lock().await;
+    let elapsed = last.elapsed();
+    if elapsed < min_spacing {
+        tokio::time::sleep(min_spacing - elapsed).await;
+    }
+    *last = Instant::now();
+}
+
+async fn resolve_inventory_cookie(steam_id: u64, proxy_url: Option<&str>) -> Option<(String, String)> {
+    let tok_opt = crate::telegram::get_runtime_accounts()
+        .into_iter()
+        .find_map(|arc| {
+            arc.lock().ok().and_then(|a| {
+                if a.steam_id == steam_id {
+                    a.refresh_token.clone().filter(|t| !t.trim().is_empty())
+                } else {
+                    None
+                }
+            })
+        });
+    let tok = tok_opt?;
+    if let Ok((sid, sls)) = get_steam_web_session(&tok, proxy_url).await {
+        Some((tok, format!("sessionid={}; steamLoginSecure={};", sid, sls)))
+    } else {
+        None
+    }
+}
+
 /// Fetch complete inventory items for cards (753), CS2 (730), TF2 (440)
-/// Includes proxy failover and rate-limit mitigation
+/// Enforces safe global Steam rate-limit pacing (>= 2800ms), session auth cookies, and 429/401 backoff retry.
 pub async fn fetch_detailed_inventory(steam_id: u64, proxy_url: Option<String>) -> Vec<InventoryItem> {
     if steam_id == 0 {
         return Vec::new();
@@ -341,6 +373,8 @@ pub async fn fetch_detailed_inventory(steam_id: u64, proxy_url: Option<String>) 
     let direct_client = build_http_client(None);
     let mut items = Vec::new();
     let referer = format!("https://steamcommunity.com/profiles/{}/inventory", steam_id);
+
+    let mut auth_pair = resolve_inventory_cookie(steam_id, proxy_url.as_deref()).await;
 
     // Contexts to fetch: 753/6 (Cards/Steam items), 730/2 (CS2), 440/2 (TF2)
     let endpoints = [
@@ -364,55 +398,96 @@ pub async fn fetch_detailed_inventory(steam_id: u64, proxy_url: Option<String>) 
                 )
             };
 
-            let req1 = client
-                .get(&url)
-                .header("Referer", &referer)
-                .header("Accept", "application/json, text/javascript, */*; q=0.01");
-            let req2 = direct_client
-                .get(&url)
-                .header("Referer", &referer)
-                .header("Accept", "application/json, text/javascript, */*; q=0.01");
-
-            let resp_res = if proxy_url.is_some() {
-                match req1.send().await {
-                    Ok(r) => Ok(r),
-                    Err(e) => {
-                        logger::log_warn(&format!("Proxy failed for {} inventory: {}, falling back to direct", label, e));
-                        req2.send().await
-                    }
-                }
-            } else {
-                req2.send().await
-            };
-
             let mut has_more = false;
-            if let Ok(resp) = resp_res {
-                if resp.status().is_success() {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        parse_inventory_json(&json, &mut items, app_id);
-                        let more = json.get("more_items").and_then(|m| m.as_i64()).unwrap_or(0) == 1
-                            || json.get("more_items").and_then(|m| m.as_bool()).unwrap_or(false);
-                        if more {
-                            if let Some(last) = json.get("last_assetid").and_then(|v| v.as_str()) {
-                                if !last.is_empty() && start_asset_id.as_deref() != Some(last) {
-                                    start_asset_id = Some(last.to_string());
-                                    has_more = true;
-                                }
-                            }
+            for attempt in 0..3 {
+                // Global rate-limit guard (>= 2800ms between all /inventory/ calls to prevent HTTP 429)
+                pace_inventory_request(Duration::from_millis(2800)).await;
+
+                let cookie_str = auth_pair.as_ref().map(|(_, c)| c.as_str()).unwrap_or("");
+                let mut req1 = client
+                    .get(&url)
+                    .header("Referer", &referer)
+                    .header("Accept", "application/json, text/javascript, */*; q=0.01");
+                let mut req2 = direct_client
+                    .get(&url)
+                    .header("Referer", &referer)
+                    .header("Accept", "application/json, text/javascript, */*; q=0.01");
+                if !cookie_str.is_empty() {
+                    req1 = req1.header("Cookie", cookie_str);
+                    req2 = req2.header("Cookie", cookie_str);
+                }
+
+                let t0 = Instant::now();
+                let resp_res = if proxy_url.is_some() {
+                    match req1.send().await {
+                        Ok(r) => Ok(r),
+                        Err(e) => {
+                            logger::log_warn(&format!("Proxy failed for {} inventory: {}, falling back to direct", label, e));
+                            req2.send().await
                         }
                     }
                 } else {
-                    logger::log_warn(&format!("Steam inventory API returned HTTP {} for {}", resp.status(), label));
+                    req2.send().await
+                };
+
+                let latency = t0.elapsed().as_millis() as u64;
+                match resp_res {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if resp.status().is_success() {
+                            crate::debug_log::record_api_request(true, false, latency, 0);
+                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                parse_inventory_json(&json, &mut items, app_id);
+                                let more = json.get("more_items").and_then(|m| m.as_i64()).unwrap_or(0) == 1
+                                    || json.get("more_items").and_then(|m| m.as_bool()).unwrap_or(false);
+                                if more {
+                                    if let Some(last) = json.get("last_assetid").and_then(|v| v.as_str()) {
+                                        if !last.is_empty() && start_asset_id.as_deref() != Some(last) {
+                                            start_asset_id = Some(last.to_string());
+                                            has_more = true;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        } else if code == 429 && attempt < 2 {
+                            let wait_secs = if attempt == 0 { 18 } else { 36 };
+                            crate::debug_log::record_api_request(false, true, latency, wait_secs);
+                            logger::log_warn(&format!(
+                                "⏳ Steam inventory 429 rate-limit for {} ({}); backing off {}s (attempt {}/3)...",
+                                label, steam_id, wait_secs, attempt + 1
+                            ));
+                            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                        } else if code == 401 && attempt < 2 {
+                            crate::debug_log::record_api_request(false, false, latency, 0);
+                            if let Some((ref tok, _)) = auth_pair {
+                                if let Ok((sid, sls)) = get_steam_web_session(tok, proxy_url.as_deref()).await {
+                                    auth_pair = Some((tok.clone(), format!("sessionid={}; steamLoginSecure={};", sid, sls)));
+                                    logger::log_warn(&format!("🔑 Refreshed Steam web session after HTTP 401 for {} inventory; retrying...", label));
+                                    tokio::time::sleep(Duration::from_secs(3)).await;
+                                    continue;
+                                }
+                            }
+                            logger::log_warn(&format!("Steam inventory API returned HTTP 401 Unauthorized for {} (check QR login/privacy)", label));
+                            break;
+                        } else {
+                            crate::debug_log::record_api_request(false, code == 429, latency, 0);
+                            logger::log_warn(&format!("Steam inventory API returned HTTP {} for {}", resp.status(), label));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        crate::debug_log::record_api_request(false, false, latency, 0);
+                        logger::log_warn(&format!("Network error fetching {} inventory: {}", label, e));
+                        break;
+                    }
                 }
             }
 
             if !has_more {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     logger::log_success(&format!("Successfully loaded {} inventory items for SteamID {}", items.len(), steam_id));
@@ -431,7 +506,7 @@ pub async fn fetch_detailed_inventory(steam_id: u64, proxy_url: Option<String>) 
         let sid = steam_id;
         let p_url = proxy_url.clone();
         tokio::spawn(async move {
-            update_inventory_market_prices(sid, needed, p_url).await;
+            update_inventory_market_prices(sid, needed, p_url, None).await;
         });
     }
 
@@ -479,10 +554,9 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
             let marketable = desc.get("marketable").and_then(|m| m.as_i64()).unwrap_or(0) == 1;
             let tradable = desc.get("tradable").and_then(|t| t.as_i64()).unwrap_or(0) == 1;
 
-            // Extract tags for game name, item type, and rarity
+            // Extract tags for game name and item type
             let mut game_name = String::new();
             let mut item_type = "Item".to_string();
-            let mut rarity_name = String::new();
 
             if let Some(tags) = desc.get("tags").and_then(|t| t.as_array()) {
                 for tag in tags {
@@ -492,8 +566,6 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
                         game_name = loc_name.to_string();
                     } else if cat == "item_class" || cat == "Type" || cat == "cardborder" {
                         item_type = loc_name.to_string();
-                    } else if cat == "Rarity" || cat == "rarity" {
-                        rarity_name = loc_name.to_string();
                     }
                 }
             }
@@ -506,47 +578,14 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
                 };
             }
 
-            // Check live price cache first, or assign realistic rarity/type estimate
-            let (base_price, seller_receives) = if let Some((p, r)) = get_cached_item_price(default_app_id, &market_hash_name) {
-                (p, r)
+            // Assign cached real Steam Market price ONLY if valid; never invent fake placeholder $0.10 / $0.05 prices
+            let (base_price_opt, seller_receives_opt) = if let Some((p, r)) = get_cached_item_price(default_app_id, &market_hash_name) {
+                if crate::data::get_global_settings().price_history_enabled {
+                    record_price(&market_hash_name, p);
+                }
+                (Some(p), Some(r))
             } else {
-                let name_lower = name.to_lowercase();
-                let type_lower = item_type.to_lowercase();
-                let rarity_lower = rarity_name.to_lowercase();
-                let estimated = if name_lower.contains("knife") || name_lower.contains("karambit") || name_lower.contains("bayonet") || name_lower.contains("gloves") {
-                    85.00
-                } else if type_lower.contains("graffiti") || name_lower.contains("sealed graffiti") {
-                    0.04
-                } else if name_lower.contains("glitter") || name_lower.contains("holo") || name_lower.contains("foil") || name_lower.contains("gold") {
-                    0.45
-                } else if type_lower.contains("sticker") || type_lower.contains("çıkartma") {
-                    0.10
-                } else if type_lower.contains("case") || type_lower.contains("kasa") || type_lower.contains("container") {
-                    0.65
-                } else if type_lower.contains("parlak") || type_lower.contains("foil") {
-                    0.30
-                } else if type_lower.contains("kart") || type_lower.contains("card") {
-                    0.06
-                } else if default_app_id == 730 {
-                    if rarity_lower.contains("covert") || name_lower.contains("covert") {
-                        10.00
-                    } else if rarity_lower.contains("classified") || name_lower.contains("classified") {
-                        3.20
-                    } else if rarity_lower.contains("restricted") || name_lower.contains("restricted") {
-                        0.95
-                    } else if rarity_lower.contains("mil-spec") || rarity_lower.contains("high grade") {
-                        0.18
-                    } else if rarity_lower.contains("industrial") {
-                        0.07
-                    } else if rarity_lower.contains("consumer") || rarity_lower.contains("base grade") {
-                        0.04
-                    } else {
-                        0.08
-                    }
-                } else {
-                    0.05
-                };
-                (estimated, calculate_seller_receives(estimated))
+                (None, None)
             };
 
             items.push(InventoryItem {
@@ -562,20 +601,94 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
                 amount,
                 marketable,
                 tradable,
-                market_price: Some(base_price),
-                user_receives: Some(seller_receives),
+                market_price: base_price_opt,
+                user_receives: seller_receives_opt,
             });
         }
     }
 }
 
-static LIVE_PRICE_CACHE: OnceLock<Mutex<HashMap<(u32, String), (f64, f64)>>> = OnceLock::new();
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedMarketPrice {
+    price: f64,
+    receives: f64,
+    fetched_ts: u64,
+}
+
+static LIVE_PRICE_CACHE: OnceLock<Mutex<HashMap<(u32, String), CachedMarketPrice>>> = OnceLock::new();
+static PRICE_FETCH_GATE: OnceLock<tokio::sync::Mutex<Instant>> = OnceLock::new();
+static PRICE_FETCH_PROGRESS: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
 
 /// Fiyat geçmişi önbelleği: market_hash_name -> PriceHistory
 static PRICE_HISTORY_CACHE: OnceLock<Mutex<HashMap<String, PriceHistory>>> = OnceLock::new();
 
-fn get_live_price_cache() -> &'static Mutex<HashMap<(u32, String), (f64, f64)>> {
-    LIVE_PRICE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn price_cache_path() -> std::path::PathBuf {
+    let base = if let Some(appdata) = std::env::var_os("APPDATA") {
+        std::path::PathBuf::from(appdata).join("SteamBooster")
+    } else if let Some(home) = std::env::var_os("USERPROFILE") {
+        std::path::PathBuf::from(home).join(".steambooster")
+    } else {
+        std::path::PathBuf::from(".")
+    };
+    let _ = std::fs::create_dir_all(&base);
+    base.join("market_prices_cache.json")
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn load_price_cache_from_disk() -> HashMap<(u32, String), CachedMarketPrice> {
+    let mut map = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(price_cache_path()) else {
+        return map;
+    };
+    let Ok(disk) = serde_json::from_str::<HashMap<String, CachedMarketPrice>>(&raw) else {
+        return map;
+    };
+    let now = current_unix_secs();
+    const TTL_SECS: u64 = 4 * 3600; // 4 hours fresh TTL
+    for (k, v) in disk {
+        if v.price > 0.0 && now.saturating_sub(v.fetched_ts) <= TTL_SECS {
+            if let Some((app_s, hash_name)) = k.split_once('|') {
+                if let Ok(app_id) = app_s.parse::<u32>() {
+                    map.insert((app_id, hash_name.to_string()), v);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn save_price_cache_to_disk(map: &HashMap<(u32, String), CachedMarketPrice>) {
+    let mut disk = HashMap::with_capacity(map.len());
+    for ((app_id, hash_name), v) in map {
+        disk.insert(format!("{}|{}", app_id, hash_name), v.clone());
+    }
+    if let Ok(json) = serde_json::to_string(&disk) {
+        let _ = std::fs::write(price_cache_path(), json);
+    }
+}
+
+fn get_live_price_cache() -> &'static Mutex<HashMap<(u32, String), CachedMarketPrice>> {
+    LIVE_PRICE_CACHE.get_or_init(|| Mutex::new(load_price_cache_from_disk()))
+}
+
+pub fn get_price_refresh_progress() -> Option<(usize, usize)> {
+    PRICE_FETCH_PROGRESS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+}
+
+fn set_price_refresh_progress(prog: Option<(usize, usize)>) {
+    if let Ok(mut g) = PRICE_FETCH_PROGRESS.get_or_init(|| Mutex::new(None)).lock() {
+        *g = prog;
+    }
 }
 
 fn get_price_history_cache() -> &'static Mutex<HashMap<String, PriceHistory>> {
@@ -589,6 +702,23 @@ pub fn get_price_history(market_hash_name: &str) -> Option<PriceHistory> {
     } else {
         None
     }
+}
+
+/// Returns (price_points, pct_change_from_first) for Inventory sparkline & % delta badge.
+pub fn get_price_history_stats(market_hash_name: &str) -> Option<(Vec<f64>, Option<f64>)> {
+    let hist = get_price_history(market_hash_name)?;
+    if hist.entries.is_empty() {
+        return None;
+    }
+    let pts: Vec<f64> = hist.entries.iter().map(|e| e.price).collect();
+    let pct = if pts.len() >= 2 && pts[0] > 0.0 {
+        let first = pts[0];
+        let last = *pts.last().unwrap_or(&first);
+        Some(((last - first) / first) * 100.0)
+    } else {
+        None
+    };
+    Some((pts, pct))
 }
 
 /// Yeni fiyatı kaydeder (değiştiyse)
@@ -607,9 +737,12 @@ pub fn record_price(market_hash_name: &str, price: f64) {
 }
 
 pub fn get_cached_item_price(app_id: u32, market_hash_name: &str) -> Option<(f64, f64)> {
+    let now = current_unix_secs();
     if let Ok(c) = get_live_price_cache().lock() {
-        if let Some(price) = c.get(&(app_id, market_hash_name.to_string())) {
-            return Some(*price);
+        if let Some(entry) = c.get(&(app_id, market_hash_name.to_string())) {
+            if now.saturating_sub(entry.fetched_ts) <= 4 * 3600 {
+                return Some((entry.price, entry.receives));
+            }
         }
     }
     None
@@ -617,80 +750,276 @@ pub fn get_cached_item_price(app_id: u32, market_hash_name: &str) -> Option<(f64
 
 pub fn set_cached_item_price(app_id: u32, market_hash_name: &str, price: (f64, f64)) {
     if let Ok(mut c) = get_live_price_cache().lock() {
-        c.insert((app_id, market_hash_name.to_string()), price);
+        c.insert(
+            (app_id, market_hash_name.to_string()),
+            CachedMarketPrice {
+                price: price.0,
+                receives: price.1,
+                fetched_ts: current_unix_secs(),
+            },
+        );
     }
 }
 
-fn parse_usd_price(raw: &str) -> Option<f64> {
-    let cleaned: String = raw
-        .replace('$', "")
-        .replace(',', ".")
+pub fn invalidate_market_prices_for(keys: &[(u32, String)]) {
+    if let Ok(mut c) = get_live_price_cache().lock() {
+        for k in keys {
+            c.remove(k);
+        }
+        save_price_cache_to_disk(&c);
+    }
+}
+
+pub fn parse_usd_price(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "--" {
+        return None;
+    }
+    let filtered: String = trimmed
         .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
         .collect();
-    cleaned.parse::<f64>().ok().filter(|&p| p > 0.0)
+    if filtered.is_empty() {
+        return None;
+    }
+    // Handle US "$1,234.56" vs European "0,14" cleanly
+    let normalized = if filtered.contains('.') && filtered.contains(',') {
+        filtered.replace(',', "")
+    } else if filtered.contains(',') {
+        let parts: Vec<&str> = filtered.split(',').collect();
+        if parts.len() == 2 && parts[1].len() <= 2 {
+            filtered.replace(',', ".")
+        } else {
+            filtered.replace(',', "")
+        }
+    } else {
+        filtered
+    };
+    normalized.parse::<f64>().ok().filter(|&p| p.is_finite() && p >= 0.01)
 }
 
-/// Fetch real-time market price for a single item by market_hash_name
-pub async fn fetch_market_price(market_hash_name: &str, app_id: u32, proxy_url: Option<String>) -> Option<(f64, f64)> {
-    if let Some(cached) = get_cached_item_price(app_id, market_hash_name) {
-        return Some(cached);
+async fn pace_market_request(min_spacing: Duration) {
+    let gate = PRICE_FETCH_GATE.get_or_init(|| tokio::sync::Mutex::new(Instant::now() - Duration::from_secs(10)));
+    let mut last = gate.lock().await;
+    let elapsed = last.elapsed();
+    if elapsed < min_spacing {
+        tokio::time::sleep(min_spacing - elapsed).await;
     }
+    *last = Instant::now();
+}
 
-    let client = build_http_client(proxy_url);
+async fn fetch_priceoverview_once(
+    client: &reqwest::Client,
+    app_id: u32,
+    market_hash_name: &str,
+) -> Result<Option<f64>, u16> {
     let url = format!(
         "https://steamcommunity.com/market/priceoverview/?country=US&currency=1&appid={}&market_hash_name={}",
         app_id,
         crate::data::urlencoding_encode(market_hash_name)
     );
+    let t0 = Instant::now();
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+        .header("Referer", "https://steamcommunity.com/market/")
+        .send()
+        .await
+        .map_err(|_| {
+            crate::debug_log::record_api_request(false, false, t0.elapsed().as_millis() as u64, 0);
+            0u16
+        })?;
 
-    for attempt in 0..2 {
-        let req = client
-            .get(&url)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .header("Accept", "application/json, text/javascript, */*; q=0.01")
-            .header("Referer", "https://steamcommunity.com/market/");
+    let code = resp.status().as_u16();
+    let ms = t0.elapsed().as_millis() as u64;
+    if !resp.status().is_success() {
+        crate::debug_log::record_api_request(false, code == 429, ms, if code == 429 { 15 } else { 0 });
+        return Err(code);
+    }
+    crate::debug_log::record_api_request(true, false, ms, 0);
+    let json: serde_json::Value = resp.json().await.map_err(|_| 0u16)?;
+    if !json.get("success").and_then(|s| s.as_bool()).unwrap_or(false) {
+        return Ok(None);
+    }
+    let lowest = json.get("lowest_price").and_then(|p| p.as_str()).and_then(parse_usd_price);
+    let median = json.get("median_price").and_then(|p| p.as_str()).and_then(parse_usd_price);
+    // Protect against extreme outlier ask listings while preferring live lowest ask when reasonable
+    let price_opt = match (lowest, median) {
+        (Some(l), Some(m)) if l > m * 2.5 => Some(m),
+        (Some(l), _) => Some(l),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    };
+    Ok(price_opt)
+}
 
-        if let Ok(resp) = req.send().await {
-            if resp.status().as_u16() == 429 && attempt == 0 {
-                tokio::time::sleep(Duration::from_millis(2500)).await;
-                continue;
+async fn fetch_histogram_prices(
+    client: &reqwest::Client,
+    app_id: u32,
+    market_hash_name: &str,
+) -> Option<(Option<f64>, Option<f64>)> {
+    let listing_url = format!(
+        "https://steamcommunity.com/market/listings/{}/{}",
+        app_id,
+        crate::data::urlencoding_encode(market_hash_name)
+    );
+    let html = client
+        .get(&listing_url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let marker = "Market_LoadOrderSpread(";
+    let idx = html.find(marker)?;
+    let rest = &html[idx + marker.len()..];
+    let end = rest.find(')')?;
+    let nameid: u64 = rest[..end].trim().parse().ok()?;
+
+    let hist_url = format!(
+        "https://steamcommunity.com/market/itemordershistogram?country=US&language=english&currency=1&item_nameid={}",
+        nameid
+    );
+    let hist: serde_json::Value = client
+        .get(&hist_url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header("Referer", &listing_url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let sell_cents = hist
+        .get("lowest_sell_order")
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+    let buy_cents = hist
+        .get("highest_buy_order")
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+    let sell_usd = sell_cents.map(|c| c / 100.0).filter(|&u| u.is_finite() && u >= 0.01);
+    let buy_usd = buy_cents.map(|c| c / 100.0).filter(|&u| u.is_finite() && u >= 0.01);
+    Some((sell_usd, buy_usd))
+}
+
+async fn fetch_histogram_fallback(
+    client: &reqwest::Client,
+    app_id: u32,
+    market_hash_name: &str,
+) -> Option<f64> {
+    let (sell_usd, buy_usd) = fetch_histogram_prices(client, app_id, market_hash_name).await?;
+    sell_usd.or(buy_usd)
+}
+
+/// Fetches the current highest buyer order price (`highest_buy_order`) for instant market selling.
+pub async fn fetch_item_buy_order_price(
+    market_hash_name: &str,
+    app_id: u32,
+    proxy_url: Option<String>,
+) -> Option<f64> {
+    let client = build_http_client(proxy_url);
+    let (sell_usd, buy_usd) = fetch_histogram_prices(&client, app_id, market_hash_name).await?;
+    buy_usd.or(sell_usd)
+}
+
+/// Refreshes live USD -> TRY / EUR / RUB / GBP currency rates once in the background.
+pub async fn refresh_exchange_rates_async() {
+    let client = build_http_client(None);
+    if let Ok(resp) = client.get("https://open.er-api.com/v6/latest/USD").send().await {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(rates) = json.get("rates") {
+                let try_r = rates.get("TRY").and_then(|v| v.as_f64()).unwrap_or(35.0);
+                let eur_r = rates.get("EUR").and_then(|v| v.as_f64()).unwrap_or(0.93);
+                let rub_r = rates.get("RUB").and_then(|v| v.as_f64()).unwrap_or(98.0);
+                let gbp_r = rates.get("GBP").and_then(|v| v.as_f64()).unwrap_or(0.79);
+                crate::data::update_exchange_rates(try_r, eur_r, rub_r, gbp_r);
             }
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    if json.get("success").and_then(|s| s.as_bool()).unwrap_or(false) {
-                        let lowest = json.get("lowest_price").and_then(|p| p.as_str()).and_then(parse_usd_price);
-                        let median = json.get("median_price").and_then(|p| p.as_str()).and_then(parse_usd_price);
-                        // Protect against outlier lowest_price spikes (e.g. $12.00 on $0.04 graffiti)
-                        let price_opt = match (lowest, median) {
-                            (Some(l), Some(m)) if l > m * 2.5 => Some(m),
-                            (Some(l), _) => Some(l),
-                            (None, Some(m)) => Some(m),
-                            (None, None) => None,
-                        };
-                        if let Some(price) = price_opt {
-                            let receives = calculate_seller_receives(price);
-                            set_cached_item_price(app_id, market_hash_name, (price, receives));
-                            record_price(market_hash_name, price);
-                            return Some((price, receives));
-                        }
-                    }
+        }
+    }
+}
+
+/// Fetch real-time Steam Community Market USD price with global rate pacing, 429 cooldown retry, and histogram fallback.
+pub async fn fetch_market_price(market_hash_name: &str, app_id: u32, proxy_url: Option<String>) -> Option<(f64, f64)> {
+    if market_hash_name.trim().is_empty() {
+        return None;
+    }
+    if let Some(cached) = get_cached_item_price(app_id, market_hash_name) {
+        return Some(cached);
+    }
+
+    let client = build_http_client(proxy_url);
+    let mut price_opt = None;
+    for attempt in 0..3 {
+        let spacing = if attempt == 0 {
+            Duration::from_millis(3100)
+        } else {
+            Duration::from_millis(4500)
+        };
+        pace_market_request(spacing).await;
+        match fetch_priceoverview_once(&client, app_id, market_hash_name).await {
+            Ok(Some(p)) => {
+                price_opt = Some(p);
+                break;
+            }
+            Ok(None) => {
+                // priceoverview returned success without values -> try listing histogram once
+                price_opt = fetch_histogram_fallback(&client, app_id, market_hash_name).await;
+                break;
+            }
+            Err(429) => {
+                let wait_secs = match attempt {
+                    0 => 22,
+                    1 => 45,
+                    _ => 0,
+                };
+                if wait_secs > 0 {
+                    logger::log_warn(&format!(
+                        "⏳ Steam Market 429 rate-limit; waiting {}s before retry ({})...",
+                        wait_secs, market_hash_name
+                    ));
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                } else {
+                    price_opt = fetch_histogram_fallback(&client, app_id, market_hash_name).await;
+                }
+            }
+            Err(_) => {
+                if attempt == 2 {
+                    price_opt = fetch_histogram_fallback(&client, app_id, market_hash_name).await;
                 }
             }
         }
-        break;
+    }
+
+    if let Some(price) = price_opt {
+        let receives = calculate_seller_receives(price);
+        set_cached_item_price(app_id, market_hash_name, (price, receives));
+        if let Ok(c) = get_live_price_cache().lock() {
+            save_price_cache_to_disk(&c);
+        }
+        record_price(market_hash_name, price);
+        return Some((price, receives));
     }
     None
 }
 
-/// Background updater for inventory items market prices
+/// Background updater for inventory items market prices with live UI progress & cache persistence.
 pub async fn update_inventory_market_prices(
     steam_id: u64,
     needed: Vec<(u32, String)>,
     proxy_url: Option<String>,
+    ui_ctx: Option<eframe::egui::Context>,
 ) {
-    let mut updated_any = false;
-    for (app_id, market_hash_name) in needed {
+    let total = needed.len();
+    if total == 0 {
+        return;
+    }
+    set_price_refresh_progress(Some((0, total)));
+    let mut updated_count = 0usize;
+
+    for (idx, (app_id, market_hash_name)) in needed.into_iter().enumerate() {
+        set_price_refresh_progress(Some((idx + 1, total)));
         if let Some((price, receives)) = fetch_market_price(&market_hash_name, app_id, proxy_url.clone()).await {
             if let Ok(mut cache) = get_detailed_cache().lock() {
                 if let Some(items) = cache.get_mut(&steam_id) {
@@ -698,17 +1027,73 @@ pub async fn update_inventory_market_prices(
                         if it.app_id == app_id && it.market_hash_name == market_hash_name {
                             it.market_price = Some(price);
                             it.user_receives = Some(receives);
-                            updated_any = true;
                         }
                     }
                 }
             }
+            updated_count += 1;
+            if let Some(ref ctx) = ui_ctx {
+                ctx.request_repaint();
+            }
         }
-        tokio::time::sleep(Duration::from_millis(450)).await;
     }
-    if updated_any {
-        logger::log_info(&format!("✓ Updated real-time Steam Community Market prices for SteamID {}", steam_id));
+
+    set_price_refresh_progress(None);
+    if let Ok(c) = get_live_price_cache().lock() {
+        save_price_cache_to_disk(&c);
     }
+    if let Some(ref ctx) = ui_ctx {
+        ctx.request_repaint();
+    }
+    if updated_count > 0 {
+        logger::log_success(&format!(
+            "💲 Updated real-time Steam Market prices for {}/{} unique item(s) (SteamID {})",
+            updated_count, total, steam_id
+        ));
+    } else {
+        logger::log_warn(&format!(
+            "⚠ Could not fetch Steam Market prices for SteamID {} (rate-limit or unmarketable).",
+            steam_id
+        ));
+    }
+}
+
+/// Clears cached prices for the given account's marketable items (when `force_refresh`) and fetches fresh Steam prices.
+pub async fn refresh_inventory_prices_for_account(
+    steam_id: u64,
+    proxy_url: Option<String>,
+    force_refresh: bool,
+    ui_ctx: Option<eframe::egui::Context>,
+) {
+    let items = get_cached_detailed_inventory(steam_id);
+    let needed: Vec<(u32, String)> = items
+        .iter()
+        .filter(|i| i.marketable && !i.market_hash_name.is_empty())
+        .map(|i| (i.app_id, i.market_hash_name.clone()))
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    if needed.is_empty() {
+        return;
+    }
+    if force_refresh {
+        invalidate_market_prices_for(&needed);
+        if let Ok(mut cache) = get_detailed_cache().lock() {
+            if let Some(inv) = cache.get_mut(&steam_id) {
+                for it in inv.items.iter_mut() {
+                    if it.marketable {
+                        it.market_price = None;
+                        it.user_receives = None;
+                    }
+                }
+            }
+        }
+        if let Some(ref ctx) = ui_ctx {
+            ctx.request_repaint();
+        }
+    }
+    update_inventory_market_prices(steam_id, needed, proxy_url, ui_ctx).await;
 }
 
 /// Bulk sell result
@@ -913,8 +1298,46 @@ pub async fn execute_bulk_sell(
             continue;
         }
 
-        let base_price = item.market_price.unwrap_or(0.05);
-        let gross = strategy.compute_price(base_price, custom_offset);
+        let base_price = if strategy == SellStrategy::HighestBuyOrder {
+            if let Some(bo) = fetch_item_buy_order_price(&item.market_hash_name, item.app_id, proxy_url.clone()).await {
+                bo
+            } else {
+                match item.market_price.filter(|&p| p >= 0.01) {
+                    Some(p) => p,
+                    None => match fetch_market_price(&item.market_hash_name, item.app_id, proxy_url.clone()).await {
+                        Some((p, _)) => p,
+                        None => {
+                            error_count += 1;
+                            last_error = Some(format!(
+                                "Skipped {} (real Steam Market price unavailable)",
+                                item.name
+                            ));
+                            continue;
+                        }
+                    },
+                }
+            }
+        } else {
+            match item.market_price.filter(|&p| p >= 0.01) {
+                Some(p) => p,
+                None => match fetch_market_price(&item.market_hash_name, item.app_id, proxy_url.clone()).await {
+                    Some((p, _)) => p,
+                    None => {
+                        error_count += 1;
+                        last_error = Some(format!(
+                            "Skipped {} (real Steam Market price unavailable)",
+                            item.name
+                        ));
+                        continue;
+                    }
+                },
+            }
+        };
+        let gross = if strategy == SellStrategy::HighestBuyOrder {
+            base_price.max(0.03)
+        } else {
+            strategy.compute_price(base_price, custom_offset)
+        };
         let net = calculate_seller_receives(gross);
         let seller_cents = ((net * 100.0).round().max(1.0)) as u64;
 
@@ -1093,10 +1516,20 @@ pub async fn check_inventory_tracker(
                 username, diff, card_count
             ));
             if global_settings.telegram_notify_cards {
-                crate::telegram::send_telegram_alert(&format!(
-                    "🃏 *[Trading Card Dropped!]* [{}]\n+{} new card(s) added to inventory! Total cards: {}",
-                    username, diff, card_count
-                ));
+                let tpl = if global_settings.telegram_card_template.trim().is_empty() {
+                    "🃏 *[Trading Card Dropped!]* [{account}]\n🎮 *Game:* {game}\n💎 *Card:* {card}\n💰 *Market Price:* {price}"
+                } else {
+                    global_settings.telegram_card_template.as_str()
+                };
+                let msg = crate::data::format_notification_template(
+                    tpl,
+                    &username,
+                    "Steam Inventory",
+                    &format!("+{} card(s) (Total: {})", diff, card_count),
+                    "-",
+                    "-",
+                );
+                crate::telegram::send_telegram_alert(&msg);
             }
         }
         let has_new_items = total > prev.total_items;
@@ -1183,7 +1616,11 @@ pub async fn trigger_auto_send_to_main(my_steam_id: u64, username: String, all_i
     let inv = fetch_detailed_inventory(my_steam_id, source_proxy.clone()).await;
     let items_to_send: Vec<_> = inv
         .into_iter()
-        .filter(|it| it.tradable && (all_items || it.app_id == 753))
+        .filter(|it| {
+            it.tradable
+                && (all_items || it.app_id == 753)
+                && crate::trade_rules::is_item_allowed_for_trade(it, &global_settings)
+        })
         .collect();
 
     if items_to_send.is_empty() {
@@ -1191,8 +1628,8 @@ pub async fn trigger_auto_send_to_main(my_steam_id: u64, username: String, all_i
     }
 
     let label = if all_items { "Auto-Send Items" } else { "Auto-Send Cards" };
-    let res = execute_consolidate_trade(
-        username,
+    let batch = execute_consolidate_trade_chunked(
+        username.clone(),
         format!("Main ({})", target_sid),
         target_sid,
         trade_url,
@@ -1200,12 +1637,22 @@ pub async fn trigger_auto_send_to_main(my_steam_id: u64, username: String, all_i
         source_tok,
         source_proxy,
         source_id_secret,
+        global_settings.trade_chunk_size,
+        Some(&global_settings),
     )
     .await;
-    if matches!(res.status, TradeOfferStatus::Error) {
-        logger::log_warn(&format!("📦 [{}] {}", label, res.message));
-    } else {
+    if batch.summary.succeeded_chunks > 0 {
         invalidate_inventory_cache(my_steam_id);
+        logger::log_success(&format!(
+            "📦 [{}] Chunk batch finished ({}): {}/{} chunks OK, {} item(s) sent",
+            label,
+            username,
+            batch.summary.succeeded_chunks,
+            batch.summary.total_chunks,
+            batch.summary.total_items_sent
+        ));
+    } else if let Some(first_err) = batch.results.iter().find(|r| r.status == TradeOfferStatus::Error) {
+        logger::log_warn(&format!("📦 [{}] {}", label, first_err.message));
     }
 }
 
@@ -1818,6 +2265,173 @@ pub async fn execute_consolidate_trade(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ChunkedConsolidateSummary {
+    pub results: Vec<ConsolidateTradeResult>,
+    pub summary: crate::trade_rules::ChunkBatchSummary,
+    pub sent_asset_ids: Vec<String>,
+}
+
+fn is_retryable_trade_error(msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    low.contains("429")
+        || low.contains("401")
+        || low.contains("rate limit")
+        || low.contains("too many requests")
+        || low.contains("unauthorized")
+        || low.contains("network error")
+        || low.contains("timed out")
+}
+
+/// Sends a large trade offer batch in configurable chunk sizes with rate-limit jitter,
+/// 429/401 exponential backoff + web-session refresh retry, structured logging, and Telegram summary.
+pub async fn execute_consolidate_trade_chunked(
+    source_username: String,
+    target_username: String,
+    target_steam_id: u64,
+    trade_url: Option<String>,
+    items: Vec<InventoryItem>,
+    source_refresh_token: Option<String>,
+    proxy_url: Option<String>,
+    source_identity_secret: Option<String>,
+    chunk_size: usize,
+    settings: Option<&crate::data::AppSettings>,
+) -> ChunkedConsolidateSummary {
+    let filtered: Vec<InventoryItem> = items
+        .into_iter()
+        .filter(|it| {
+            it.tradable
+                && settings
+                    .map(|s| crate::trade_rules::is_item_allowed_for_trade(it, s))
+                    .unwrap_or(true)
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        return ChunkedConsolidateSummary {
+            results: vec![ConsolidateTradeResult {
+                source_username,
+                target_username,
+                item_count: 0,
+                trade_offer_id: None,
+                status: TradeOfferStatus::Error,
+                message: "No tradable & unlocked items matched the active trade rules.".to_string(),
+            }],
+            summary: crate::trade_rules::ChunkBatchSummary::default(),
+            sent_asset_ids: Vec::new(),
+        };
+    }
+
+    let chunks = crate::trade_rules::plan_trade_chunks(&filtered, chunk_size);
+    let total_chunks = chunks.len();
+    let mut results = Vec::with_capacity(total_chunks);
+    let mut summary = crate::trade_rules::ChunkBatchSummary::default();
+    let mut sent_asset_ids = Vec::new();
+
+    logger::log_info(&format!(
+        "📦 [Chunked Trade] {} -> {}: {} item(s) split into {} chunk(s) (max {}/chunk)",
+        source_username,
+        target_username,
+        filtered.len(),
+        total_chunks,
+        chunk_size.clamp(1, 255)
+    ));
+
+    const MAX_RETRIES: u32 = 3;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let chunk_num = idx + 1;
+        let chunk_items_len = chunk.len();
+        if idx > 0 {
+            let pause = crate::trade_rules::compute_chunk_delay(idx, 0);
+            logger::log_info(&format!(
+                "⏳ [Chunk {}/{}] Waiting {:.2}s before next Steam offer ({} -> {})...",
+                chunk_num,
+                total_chunks,
+                pause.as_secs_f32(),
+                source_username,
+                target_username
+            ));
+            tokio::time::sleep(pause).await;
+        }
+
+        let mut attempt: u32 = 0;
+        let mut final_res = loop {
+            let res = execute_consolidate_trade(
+                source_username.clone(),
+                target_username.clone(),
+                target_steam_id,
+                trade_url.clone(),
+                chunk.clone(),
+                source_refresh_token.clone(),
+                proxy_url.clone(),
+                source_identity_secret.clone(),
+            )
+            .await;
+
+            if res.status != TradeOfferStatus::Error || attempt >= MAX_RETRIES || !is_retryable_trade_error(&res.message) {
+                break res;
+            }
+            attempt += 1;
+            let backoff = crate::trade_rules::compute_chunk_delay(idx, attempt);
+            logger::log_warn(&format!(
+                "🔄 [Chunk {}/{}] Retry {}/{} in {:.1}s due to Steam 429/401/network ({}): {}",
+                chunk_num,
+                total_chunks,
+                attempt,
+                MAX_RETRIES,
+                backoff.as_secs_f32(),
+                source_username,
+                res.message
+            ));
+            tokio::time::sleep(backoff).await;
+        };
+
+        let ok = final_res.status != TradeOfferStatus::Error;
+        summary.record_chunk(ok, chunk_items_len);
+        if ok {
+            for it in &chunk {
+                sent_asset_ids.push(it.asset_id.clone());
+            }
+        }
+        final_res.message = format!(
+            "[Chunk {}/{}, {} items] {}",
+            chunk_num, total_chunks, chunk_items_len, final_res.message
+        );
+        if ok {
+            logger::log_success(&format!(
+                "✅ [Chunk {}/{}] {} -> {}: {}",
+                chunk_num, total_chunks, source_username, target_username, final_res.message
+            ));
+        } else {
+            logger::log_error(&format!(
+                "❌ [Chunk {}/{}] {} -> {}: {}",
+                chunk_num, total_chunks, source_username, target_username, final_res.message
+            ));
+        }
+        results.push(final_res);
+    }
+
+    let summary_line = format!(
+        "📦 Chunked Trade Summary ({} -> {}): {}/{} chunk(s) OK, {} failed, {} item(s) sent.",
+        source_username,
+        target_username,
+        summary.succeeded_chunks,
+        summary.total_chunks,
+        summary.failed_chunks,
+        summary.total_items_sent
+    );
+    if summary.failed_chunks == 0 {
+        logger::log_success(&summary_line);
+    } else {
+        logger::log_warn(&summary_line);
+    }
+    if settings.map(|s| s.telegram_enabled).unwrap_or(false) {
+        crate::telegram::send_telegram_alert(&summary_line);
+    }
+
+    ChunkedConsolidateSummary { results, summary, sent_asset_ids }
+}
+
 fn strip_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
@@ -2055,6 +2669,838 @@ pub async fn confirm_mobile_confirmations(
     Ok(confirmed_count)
 }
 
+/// Tests HTTP/SOCKS5 proxy reachability and latency (`ms` + external IP).
+pub async fn test_proxy_connection(proxy_url: Option<String>) -> Result<(u128, String), String> {
+    let client = if let Some(ref raw) = proxy_url.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(*raw).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+        reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("Client error: {}", e))?
+    } else {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("Client error: {}", e))?
+    };
+
+    let start = Instant::now();
+    let resp = client
+        .get("https://api.ipify.org")
+        .send()
+        .await
+        .map_err(|e| format!("Connection failed: {}", e))?;
+    let latency_ms = start.elapsed().as_millis();
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let ip = resp.text().await.unwrap_or_else(|_| "OK".to_string()).trim().to_string();
+    Ok((latency_ms, ip))
+}
+
+/// Picks primary proxy if reachable (or only primary configured), otherwise falls back to `backup` proxy.
+pub async fn pick_working_proxy(primary: Option<String>, backup: Option<String>) -> Option<String> {
+    let p_clean = primary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let b_clean = backup.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    match (p_clean, b_clean) {
+        (Some(p), Some(b)) => {
+            if test_proxy_connection(Some(p.clone())).await.is_ok() {
+                Some(p)
+            } else if test_proxy_connection(Some(b.clone())).await.is_ok() {
+                logger::log_warn(&format!("⚠️ Primary proxy failed health check; switched to backup proxy ({})", b));
+                Some(b)
+            } else {
+                Some(p)
+            }
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+static PROXY_FAIL_MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+pub fn mark_proxy_failed(proxy: &str) {
+    let clean = proxy.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let map = PROXY_FAIL_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        g.insert(clean.to_string(), Instant::now());
+    }
+}
+
+pub fn is_proxy_cooling_down(proxy: &str) -> bool {
+    let clean = proxy.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let map = PROXY_FAIL_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = map.lock() {
+        if let Some(t) = g.get(clean) {
+            return t.elapsed() < Duration::from_secs(180);
+        }
+    }
+    false
+}
+
+/// Resolves best available proxy using account primary -> backup -> global Proxy Pool (skipping failed proxies).
+pub fn pick_effective_proxy(
+    primary: Option<&str>,
+    backup: Option<&str>,
+    settings: &crate::data::AppSettings,
+) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(p) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(p.to_string());
+    }
+    if let Some(b) = backup.map(str::trim).filter(|s| !s.is_empty()) {
+        if !candidates.iter().any(|x| x == b) {
+            candidates.push(b.to_string());
+        }
+    }
+    if settings.proxy_failover_enabled {
+        for p in &settings.proxy_pool {
+            let clean = p.trim();
+            if !clean.is_empty() && !candidates.iter().any(|x| x == clean) {
+                candidates.push(clean.to_string());
+            }
+        }
+    }
+    for c in &candidates {
+        if !is_proxy_cooling_down(c) {
+            return Some(c.clone());
+        }
+    }
+    candidates.into_iter().next()
+}
+
+pub async fn test_proxy_pool(pool: Vec<String>) -> Vec<(String, Result<(u128, String), String>)> {
+    let mut results = Vec::new();
+    for raw in pool {
+        let p = raw.trim().to_string();
+        if p.is_empty() {
+            continue;
+        }
+        let res = test_proxy_connection(Some(p.clone())).await;
+        if res.is_err() {
+            mark_proxy_failed(&p);
+        }
+        results.push((p, res));
+    }
+    results
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingGiftOffer {
+    pub offer_id: String,
+    pub partner_account_id: u64,
+    pub receive_count: usize,
+    pub give_count: usize,
+}
+
+async fn accept_trade_offer_http(
+    client: &reqwest::Client,
+    session_id: &str,
+    cookie_header: &str,
+    offer_id: &str,
+    partner_account_id: u64,
+) -> Result<(), String> {
+    let accept_url = format!("https://steamcommunity.com/tradeoffer/{}/accept", offer_id);
+    let referer = format!("https://steamcommunity.com/tradeoffer/{}/", offer_id);
+    let partner_sid = if partner_account_id > 76561197960265728 {
+        partner_account_id
+    } else {
+        76561197960265728 + partner_account_id
+    };
+    let body = format!(
+        "sessionid={}&serverid=1&tradeofferid={}&partner={}&captcha=",
+        crate::data::urlencoding_encode(session_id),
+        crate::data::urlencoding_encode(offer_id),
+        partner_sid
+    );
+    let resp = client
+        .post(&accept_url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header("Referer", &referer)
+        .header("Origin", "https://steamcommunity.com")
+        .header("Cookie", cookie_header)
+        .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error accepting offer {}: {}", offer_id, e))?;
+
+    let status = resp.status().as_u16();
+    let txt = resp.text().await.unwrap_or_default();
+    if status != 200 {
+        return Err(format!("HTTP {} accepting offer {}: {}", status, offer_id, txt));
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&txt) {
+        if let Some(err) = json.get("strError").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return Err(format!("Offer {} rejected: {}", offer_id, err));
+        }
+    }
+    Ok(())
+}
+
+/// Checks incoming Steam trade offers and safely auto-accepts ONLY free/gift offers (`give_count == 0 && receive_count > 0`).
+pub async fn fetch_and_accept_gift_offers(
+    username: &str,
+    refresh_token: Option<String>,
+    proxy_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<(usize, usize), String> {
+    let tok = refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "No saved Steam web token (QR login required)".to_string())?;
+
+    let (session_id, steam_login_secure) = get_steam_web_session(&tok, proxy_url.as_deref()).await?;
+    let steam_id = extract_steam_id_from_cookie(&steam_login_secure)
+        .ok_or_else(|| "Could not resolve SteamID from web cookie".to_string())?;
+    let cookie_header = format!("sessionid={}; steamLoginSecure={};", session_id, steam_login_secure);
+    let client = build_http_client(proxy_url.clone());
+
+    let mut gift_offers: Vec<IncomingGiftOffer> = Vec::new();
+    let mut total_incoming = 0usize;
+
+    let clean_key = api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    if let Some(ref key) = clean_key {
+        let api_url = format!(
+            "https://api.steampowered.com/IEconService/GetTradeOffers/v1/?key={}&get_received_offers=1&active_only=1",
+            crate::data::urlencoding_encode(key)
+        );
+        if let Ok(resp) = client.get(&api_url).send().await {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = json.get("response").and_then(|r| r.get("trade_offers_received")).and_then(|a| a.as_array()) {
+                    for off in arr {
+                        let state = off.get("trade_offer_state").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if state != 2 {
+                            continue;
+                        }
+                        total_incoming += 1;
+                        let give_cnt = off.get("items_to_give").and_then(|a| a.as_array()).map(|a| a.len()).unwrap_or(0);
+                        let recv_cnt = off.get("items_to_receive").and_then(|a| a.as_array()).map(|a| a.len()).unwrap_or(0);
+                        let oid = off.get("tradeofferid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let partner = off.get("accountid_other").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if !oid.is_empty() && give_cnt == 0 && recv_cnt > 0 {
+                            gift_offers.push(IncomingGiftOffer {
+                                offer_id: oid,
+                                partner_account_id: partner,
+                                receive_count: recv_cnt,
+                                give_count: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Fallback: parse incoming tradeoffers page with authenticated session cookies
+        let page_url = format!("https://steamcommunity.com/profiles/{}/tradeoffers/?l=english", steam_id);
+        let html = client
+            .get(&page_url)
+            .header("Cookie", &cookie_header)
+            .send()
+            .await
+            .map_err(|e| format!("Tradeoffers page error: {}", e))?
+            .text()
+            .await
+            .unwrap_or_default();
+        for block in html.split("id=\"tradeofferid_").skip(1) {
+            let oid = block.split('"').next().unwrap_or("").trim().to_string();
+            if oid.is_empty() || !oid.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let section = block.split("id=\"tradeofferid_").next().unwrap_or(block);
+            let sub = &section[..section.len().min(9000)];
+            // Primary section = items we give ("Your offerings"); Secondary = items they offer ("Items you receive")
+            let primary_part = sub
+                .split("tradeoffer_items primary")
+                .nth(1)
+                .and_then(|s| s.split("tradeoffer_items_rule").next())
+                .unwrap_or("");
+            let secondary_part = sub
+                .split("tradeoffer_items secondary")
+                .nth(1)
+                .and_then(|s| s.split("tradeoffer_offer_footer").next())
+                .unwrap_or("");
+            let give_cnt = primary_part.matches("data-economy-item=").count();
+            let recv_cnt = secondary_part.matches("data-economy-item=").count();
+            total_incoming += 1;
+            let partner = sub
+                .split("ShowTradeOffer( '")
+                .nth(1)
+                .and_then(|s| s.split(',').nth(1))
+                .and_then(|p| p.trim().trim_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().ok())
+                .unwrap_or(0);
+            if give_cnt == 0 && recv_cnt > 0 {
+                gift_offers.push(IncomingGiftOffer {
+                    offer_id: oid,
+                    partner_account_id: partner,
+                    receive_count: recv_cnt,
+                    give_count: 0,
+                });
+            }
+        }
+    }
+
+    let mut accepted = 0usize;
+    for g in gift_offers {
+        if g.give_count != 0 || g.receive_count == 0 {
+            continue;
+        }
+        match accept_trade_offer_http(&client, &session_id, &cookie_header, &g.offer_id, g.partner_account_id).await {
+            Ok(()) => {
+                accepted += 1;
+                logger::log_success(&format!(
+                    "🎁 [Auto-Accept] Accepted gift offer #{} on {} (+{} item(s), 0 given)",
+                    g.offer_id, username, g.receive_count
+                ));
+            }
+            Err(e) => {
+                logger::log_warn(&format!("⚠️ [Auto-Accept] {}", e));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+
+    if accepted > 0 {
+        invalidate_inventory_cache(steam_id);
+        let msg = format!("🎁 Auto-Accept ({}): Accepted {} free gift offer(s).", username, accepted);
+        if crate::data::get_global_settings().telegram_enabled {
+            crate::telegram::send_telegram_alert(&msg);
+        }
+    }
+
+    Ok((accepted, total_incoming))
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveMarketListing {
+    pub listing_id: String,
+    pub asset_id: String,
+    pub app_id: u32,
+    pub context_id: String,
+    pub name: String,
+    pub market_hash_name: String,
+    pub listed_price_usd: f64,
+    pub market_lowest_usd: Option<f64>,
+}
+
+fn decode_market_hash_from_url(url_part: &str) -> String {
+    let mut out = String::new();
+    let bytes = url_part.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    clean_html_entities(&out)
+}
+
+/// Fetches active Steam Community Market sell listings for the authenticated account.
+pub async fn fetch_my_market_listings(
+    refresh_token: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<Vec<ActiveMarketListing>, String> {
+    let tok = refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "QR / Steam session token required for My Listings.".to_string())?;
+
+    let (session_id, steam_login_secure) = get_steam_web_session(&tok, proxy_url.as_deref()).await?;
+    let cookie = format!("sessionid={}; steamLoginSecure={};", session_id, steam_login_secure);
+    let client = build_http_client(proxy_url.clone());
+
+    let url = "https://steamcommunity.com/market/mylistings/render/?query=&start=0&count=100";
+    let resp = client
+        .get(url)
+        .header("Cookie", &cookie)
+        .header("Referer", "https://steamcommunity.com/market/")
+        .send()
+        .await
+        .map_err(|e| format!("Network error fetching mylistings: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Steam Market mylistings HTTP {}", resp.status()));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid mylistings JSON: {}", e))?;
+
+    let results_html = json.get("results_html").and_then(|v| v.as_str()).unwrap_or("");
+    let assets_obj = json.get("assets");
+
+    let mut out = Vec::new();
+    for block in results_html.split("RemoveMarketListing(").skip(1) {
+        let args_str = block.split(')').next().unwrap_or("");
+        let parts: Vec<String> = args_str
+            .split(',')
+            .map(|p| p.trim().trim_matches('\'').trim_matches('"').to_string())
+            .collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let listing_id = parts[1].clone();
+        let app_id: u32 = parts[2].parse().unwrap_or(0);
+        let context_id = parts[3].clone();
+        let asset_id = parts[4].clone();
+        if listing_id.is_empty() || app_id == 0 {
+            continue;
+        }
+
+        // Resolve name and market_hash_name from `assets[app_id][context_id][asset_id]`
+        let asset_meta = assets_obj
+            .and_then(|a| a.get(&app_id.to_string()))
+            .and_then(|ap| ap.get(&context_id))
+            .and_then(|cx| cx.get(&asset_id));
+
+        let mut name = asset_meta
+            .and_then(|m| m.get("name").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let mut market_hash_name = asset_meta
+            .and_then(|m| m.get("market_hash_name").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+
+        if market_hash_name.is_empty() {
+            let link_marker = format!("/market/listings/{}/", app_id);
+            if let Some(lpos) = block.find(&link_marker) {
+                let rest = &block[lpos + link_marker.len()..];
+                if let Some(endq) = rest.find('"') {
+                    market_hash_name = decode_market_hash_from_url(&rest[..endq]);
+                }
+            }
+        }
+        if name.is_empty() {
+            name = market_hash_name.clone();
+        }
+
+        // Parse buyer-facing listed price cleanly from the row price span
+        let price_raw = block
+            .split("market_listing_price_with_fee")
+            .nth(1)
+            .or_else(|| block.split("market_listing_price").nth(1))
+            .and_then(|s| s.split('>').nth(1))
+            .and_then(|s| s.split("</span>").next())
+            .unwrap_or("");
+        let listed_price_usd = parse_usd_price(price_raw).unwrap_or(0.0);
+
+        let market_lowest_usd = get_cached_item_price(app_id, &market_hash_name).map(|(p, _)| p);
+        out.push(ActiveMarketListing {
+            listing_id,
+            asset_id,
+            app_id,
+            context_id,
+            name,
+            market_hash_name,
+            listed_price_usd,
+            market_lowest_usd,
+        });
+    }
+
+    // Fetch live market lowest prices for unique listed items if not yet cached
+    let unique_needed: Vec<(u32, String)> = out
+        .iter()
+        .filter(|l| l.market_lowest_usd.is_none() && !l.market_hash_name.is_empty())
+        .map(|l| (l.app_id, l.market_hash_name.clone()))
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .take(25)
+        .collect();
+    for (aid, mhn) in unique_needed {
+        if let Some((live_p, _)) = fetch_market_price(&mhn, aid, proxy_url.clone()).await {
+            for item in &mut out {
+                if item.app_id == aid && item.market_hash_name == mhn {
+                    item.market_lowest_usd = Some(live_p);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Cancels an active Steam Market listing (`removelisting`).
+pub async fn cancel_market_listing(
+    listing_id: &str,
+    refresh_token: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<(), String> {
+    let tok = refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "QR / Steam session token required.".to_string())?;
+    let (session_id, steam_login_secure) = get_steam_web_session(&tok, proxy_url.as_deref()).await?;
+    let cookie = format!("sessionid={}; steamLoginSecure={};", session_id, steam_login_secure);
+    let client = build_http_client(proxy_url);
+
+    let url = format!("https://steamcommunity.com/market/removelisting/{}", listing_id);
+    let body = format!("sessionid={}", crate::data::urlencoding_encode(&session_id));
+    let resp = client
+        .post(&url)
+        .header("Cookie", &cookie)
+        .header("Referer", "https://steamcommunity.com/market/")
+        .header("Origin", "https://steamcommunity.com")
+        .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error removing listing {}: {}", listing_id, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} removing listing {}", resp.status(), listing_id));
+    }
+    logger::log_info(&format!("🗑 Cancelled Steam Market listing #{}", listing_id));
+    Ok(())
+}
+
+/// Cancels active listings that have been undercut above live market lowest price and re-lists them at `(lowest - 0.01)`.
+pub async fn auto_reprice_undercut_listings(
+    refresh_token: Option<String>,
+    steam_id: u64,
+    proxy_url: Option<String>,
+    settings: &crate::data::AppSettings,
+) -> Result<(usize, usize), String> {
+    let tok = refresh_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "QR / Steam session token required.".to_string())?;
+
+    let listings = fetch_my_market_listings(Some(tok.clone()), proxy_url.clone()).await?;
+    let scanned = listings.len();
+    let (session_id, steam_login_secure) = get_steam_web_session(&tok, proxy_url.as_deref()).await?;
+    let cookie = format!("sessionid={}; steamLoginSecure={};", session_id, steam_login_secure);
+    let client = build_http_client(proxy_url.clone());
+
+    let mut repriced = 0usize;
+    for l in listings {
+        if l.listed_price_usd <= 0.03 {
+            continue;
+        }
+        let dummy = InventoryItem {
+            asset_id: l.asset_id.clone(),
+            name: l.name.clone(),
+            market_hash_name: l.market_hash_name.clone(),
+            app_id: l.app_id,
+            marketable: true,
+            tradable: true,
+            ..Default::default()
+        };
+        if crate::trade_rules::is_item_locked(&dummy, settings) {
+            continue;
+        }
+        let live_lowest = match l.market_lowest_usd {
+            Some(p) => Some(p),
+            None => fetch_market_price(&l.market_hash_name, l.app_id, proxy_url.clone()).await.map(|(p, _)| p),
+        };
+        let Some(lowest) = live_lowest else { continue };
+        // Reprice only when our listing is meaningfully higher than current lowest listing
+        if l.listed_price_usd <= lowest + 0.015 {
+            continue;
+        }
+        let new_gross = (lowest - 0.01).max(0.03);
+        let new_net = calculate_seller_receives(new_gross);
+        let seller_cents = ((new_net * 100.0).round().max(1.0)) as u64;
+
+        let rm_url = format!("https://steamcommunity.com/market/removelisting/{}", l.listing_id);
+        let rm_body = format!("sessionid={}", crate::data::urlencoding_encode(&session_id));
+        let rm_ok = client
+            .post(&rm_url)
+            .header("Cookie", &cookie)
+            .header("Referer", "https://steamcommunity.com/market/")
+            .header("Origin", "https://steamcommunity.com")
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            .body(rm_body)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if !rm_ok {
+            continue;
+        }
+
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+
+        let form = format!(
+            "sessionid={}&appid={}&contextid={}&assetid={}&amount=1&price={}",
+            crate::data::urlencoding_encode(&session_id),
+            l.app_id,
+            crate::data::urlencoding_encode(&l.context_id),
+            crate::data::urlencoding_encode(&l.asset_id),
+            seller_cents
+        );
+        let referer = format!("https://steamcommunity.com/profiles/{}/inventory/", steam_id);
+        if let Ok(sell_resp) = client
+            .post("https://steamcommunity.com/market/sellitem/")
+            .header("Cookie", &cookie)
+            .header("Referer", &referer)
+            .header("Origin", "https://steamcommunity.com")
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            .body(form)
+            .send()
+            .await
+        {
+            if sell_resp.status().is_success() {
+                if let Ok(sj) = sell_resp.json::<serde_json::Value>().await {
+                    if sj.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        repriced += 1;
+                        logger::log_success(&format!(
+                            "⚡ [Auto-Reprice] {} repriced ${:.2} -> ${:.2}",
+                            l.name, l.listed_price_usd, new_gross
+                        ));
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+    }
+
+    invalidate_inventory_cache(steam_id);
+    Ok((repriced, scanned))
+}
+
+/// Sends outgoing friend requests from all QR-authenticated alt accounts to `main_steam_id`
+/// and automatically accepts them on the Main account via `AddFriendAjax`.
+pub async fn auto_friend_alts_and_main(
+    main_steam_id: u64,
+    main_username: String,
+    main_token: Option<String>,
+    main_proxy: Option<String>,
+    alts: Vec<(String, u64, Option<String>, Option<String>)>,
+) -> Result<(usize, usize), String> {
+    if main_steam_id == 0 {
+        return Err("Target Main account has invalid SteamID.".to_string());
+    }
+    let m_tok = main_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Target Main account '{}' requires QR login token.", main_username))?;
+
+    let (main_sid, main_sls) = get_steam_web_session(&m_tok, main_proxy.as_deref()).await?;
+    let main_cookie = format!("sessionid={}; steamLoginSecure={};", main_sid, main_sls);
+    let main_client = build_http_client(main_proxy);
+
+    let mut attempted = 0usize;
+    let mut connected = 0usize;
+
+    for (alt_user, alt_steam_id, alt_tok_opt, alt_proxy) in alts {
+        if alt_steam_id == 0 || alt_steam_id == main_steam_id {
+            continue;
+        }
+        let Some(alt_tok) = alt_tok_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        attempted += 1;
+        if let Ok((a_sid, a_sls)) = get_steam_web_session(&alt_tok, alt_proxy.as_deref()).await {
+            let a_cookie = format!("sessionid={}; steamLoginSecure={};", a_sid, a_sls);
+            let a_client = build_http_client(alt_proxy);
+            let add_body = format!(
+                "sessionID={}&steamid={}&accept_invite=0",
+                crate::data::urlencoding_encode(&a_sid),
+                main_steam_id
+            );
+            let _ = a_client
+                .post("https://steamcommunity.com/actions/AddFriendAjax")
+                .header("Cookie", &a_cookie)
+                .header("Referer", &format!("https://steamcommunity.com/profiles/{}", main_steam_id))
+                .header("Origin", "https://steamcommunity.com")
+                .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                .body(add_body)
+                .send()
+                .await;
+
+            tokio::time::sleep(Duration::from_millis(900)).await;
+
+            let accept_body = format!(
+                "sessionID={}&steamid={}&accept_invite=1",
+                crate::data::urlencoding_encode(&main_sid),
+                alt_steam_id
+            );
+            if let Ok(acc_resp) = main_client
+                .post("https://steamcommunity.com/actions/AddFriendAjax")
+                .header("Cookie", &main_cookie)
+                .header("Referer", &format!("https://steamcommunity.com/profiles/{}/friends/pending", main_steam_id))
+                .header("Origin", "https://steamcommunity.com")
+                .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                .body(accept_body)
+                .send()
+                .await
+            {
+                if acc_resp.status().is_success() {
+                    connected += 1;
+                    logger::log_success(&format!("🤝 [Auto-Friend] Connected {} <-> {}", alt_user, main_username));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+    }
+
+    Ok((connected, attempted))
+}
+
+static AUTO_SELL_DAILY: OnceLock<Mutex<(String, u32)>> = OnceLock::new();
+
+pub fn remaining_auto_sell_quota(daily_limit: u32) -> u32 {
+    if daily_limit == 0 {
+        return u32::MAX;
+    }
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let lock = AUTO_SELL_DAILY.get_or_init(|| Mutex::new((today.clone(), 0)));
+    if let Ok(mut g) = lock.lock() {
+        if g.0 != today {
+            *g = (today, 0);
+        }
+        daily_limit.saturating_sub(g.1)
+    } else {
+        daily_limit
+    }
+}
+
+pub fn record_auto_sell_sold(count: u32) {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let lock = AUTO_SELL_DAILY.get_or_init(|| Mutex::new((today.clone(), 0)));
+    if let Ok(mut g) = lock.lock() {
+        if g.0 != today {
+            *g = (today, count);
+        } else {
+            g.1 = g.1.saturating_add(count);
+        }
+    }
+}
+
+/// Evaluates cached inventory items against Smart Auto-Sell filters (`cards_only`, `duplicates_only`,
+/// `game_filter`, `auto_sell_threshold`, and remaining `daily_limit`).
+pub fn filter_auto_sell_candidates(items: &[InventoryItem], settings: &crate::data::AppSettings, remaining_quota: u32) -> Vec<InventoryItem> {
+    if remaining_quota == 0 {
+        return Vec::new();
+    }
+    let filters: Vec<String> = settings
+        .auto_sell_game_filter
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut counts_by_hash: HashMap<String, usize> = HashMap::new();
+    if settings.auto_sell_duplicates_only {
+        for it in items.iter().filter(|i| i.marketable) {
+            *counts_by_hash.entry(it.market_hash_name.clone()).or_insert(0) += (it.amount.max(1)) as usize;
+        }
+    }
+
+    let mut kept_one: HashMap<String, bool> = HashMap::new();
+    let mut out = Vec::new();
+    for it in items {
+        if !it.marketable {
+            continue;
+        }
+        if crate::trade_rules::is_item_locked(it, settings)
+            || (settings.whitelist_enabled && !crate::trade_rules::is_item_whitelisted(it, settings))
+        {
+            continue;
+        }
+        let price = match it.market_price {
+            Some(p) if p > 0.005 && p <= settings.auto_sell_threshold => p,
+            _ => continue,
+        };
+        let _ = price;
+        if settings.auto_sell_cards_only {
+            let t = it.item_type.to_lowercase();
+            if !t.contains("card") && !t.contains("kart") && !t.contains("карточ") {
+                continue;
+            }
+        }
+        if !filters.is_empty() {
+            let g_low = it.game_name.to_lowercase();
+            let app_s = it.app_id.to_string();
+            if !filters.iter().any(|f| g_low.contains(f) || app_s == *f) {
+                continue;
+            }
+        }
+        if settings.auto_sell_duplicates_only {
+            let total_copies = counts_by_hash.get(&it.market_hash_name).copied().unwrap_or(0);
+            if total_copies <= 1 {
+                continue;
+            }
+            if !kept_one.contains_key(&it.market_hash_name) {
+                kept_one.insert(it.market_hash_name.clone(), true);
+                if it.amount <= 1 {
+                    continue;
+                }
+            }
+        }
+        out.push(it.clone());
+        if out.len() >= remaining_quota as usize {
+            break;
+        }
+    }
+    out
+}
+
+pub fn find_auto_sell_candidates(steam_id: u64, settings: &crate::data::AppSettings) -> Vec<InventoryItem> {
+    let items = get_cached_detailed_inventory(steam_id);
+    let quota = remaining_auto_sell_quota(settings.auto_sell_daily_limit);
+    filter_auto_sell_candidates(&items, settings, quota)
+}
+
+pub async fn run_smart_auto_sell_for_account(
+    refresh_token: Option<String>,
+    steam_id: u64,
+    proxy_url: Option<String>,
+    identity_secret: Option<String>,
+    settings: &crate::data::AppSettings,
+) -> BulkSellResult {
+    let candidates = find_auto_sell_candidates(steam_id, settings);
+    if candidates.is_empty() {
+        return BulkSellResult {
+            total_sold: 0,
+            total_gross: 0.0,
+            total_net: 0.0,
+            requires_mobile_confirmation: false,
+            mobile_confirmation_count: 0,
+            error_count: 0,
+            error_message: Some("No matching items under active Auto-Sell rules.".to_string()),
+            sold_asset_ids: Vec::new(),
+        };
+    }
+    let res = execute_bulk_sell(
+        &candidates,
+        settings.sell_strategy,
+        settings.sell_custom_offset,
+        refresh_token,
+        steam_id,
+        proxy_url,
+        identity_secret,
+    )
+    .await;
+    if res.total_sold > 0 {
+        record_auto_sell_sold(res.total_sold as u32);
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2079,5 +3525,44 @@ mod tests {
         assert_eq!(did.len(), 8 + 36);
         let key = generate_confirmation_key(b"test_secret_bytes", 1_700_000_000, "conf").unwrap();
         assert!(!key.is_empty());
+    }
+
+    #[test]
+    fn test_smart_auto_sell_filters() {
+        let mut settings = crate::data::AppSettings::default();
+        settings.auto_sell_threshold = 0.20;
+        settings.auto_sell_cards_only = true;
+        settings.auto_sell_duplicates_only = true;
+        settings.auto_sell_game_filter = "cs2, 730, Portal".to_string();
+
+        let make = |id: &str, hash: &str, typ: &str, game: &str, app_id: u32, price: f64| InventoryItem {
+            asset_id: id.into(),
+            market_hash_name: hash.into(),
+            item_type: typ.into(),
+            game_name: game.into(),
+            app_id,
+            amount: 1,
+            marketable: true,
+            market_price: Some(price),
+            ..Default::default()
+        };
+        let items = vec![
+            make("1", "CardA", "Trading Card", "Portal 2", 620, 0.08),
+            make("2", "CardA", "Trading Card", "Portal 2", 620, 0.08), // duplicate kept 1 -> sold 1
+            make("3", "CardB", "Trading Card", "Portal 2", 620, 0.08), // unique -> skipped by duplicates_only
+            make("4", "Crate", "Container", "CS2", 730, 0.10),        // non-card -> skipped by cards_only
+            make("5", "Expensive", "Trading Card", "Portal 2", 620, 0.90), // > threshold
+        ];
+        let matched = filter_auto_sell_candidates(&items, &settings, 10);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].asset_id, "2");
+    }
+
+    #[test]
+    fn test_parse_usd_price_formats() {
+        assert_eq!(parse_usd_price("$0.09"), Some(0.09));
+        assert_eq!(parse_usd_price("$1,234.56"), Some(1234.56));
+        assert_eq!(parse_usd_price("0,14 USD"), Some(0.14));
+        assert_eq!(parse_usd_price("--"), None);
     }
 }

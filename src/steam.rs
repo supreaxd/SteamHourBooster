@@ -181,7 +181,23 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
     set_process_priority(&settings.process_priority);
     boost_started();
 
-    let (id, username, password, _refresh_token, shared_secret, games, custom_title, persona_state, afk_reply_custom, proxy_url) = {
+    let (
+        id,
+        username,
+        password,
+        _refresh_token,
+        shared_secret,
+        games,
+        custom_title,
+        persona_state,
+        afk_reply_custom,
+        proxy_url,
+        backup_proxy_url,
+        game_preset_enabled,
+        preset_games,
+        preset_start_hour,
+        preset_end_hour,
+    ) = {
         let a = account.lock().unwrap();
         (
             a.id,
@@ -194,6 +210,11 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
             a.persona_state,
             a.afk_reply_custom.clone(),
             a.proxy.clone(),
+            a.backup_proxy.clone(),
+            a.game_preset_enabled,
+            a.preset_games.clone(),
+            a.preset_start_hour,
+            a.preset_end_hour,
         )
     };
 
@@ -235,7 +256,11 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
     let acc_for_task = account.clone();
 
     get_runtime().spawn(async move {
-        let mut current_games = games;
+        let base_games = games.clone();
+        let mut active_preset_window = game_preset_enabled
+            && !preset_games.is_empty()
+            && is_within_schedule(preset_start_hour, preset_end_hour, chrono::Timelike::hour(&Local::now()) as u8);
+        let mut current_games = if active_preset_window { preset_games.clone() } else { games };
         let mut current_title = custom_title;
         let mut current_persona = persona_state;
         let mut current_afk_custom = afk_reply_custom;
@@ -434,6 +459,7 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                             format!("Login failed: {}", err_str)
                         };
                         logger::log_error(&format!("[{}] Login error: {}", username, err_str));
+                        crate::discord::notify_error(&username, &friendly_err);
                         let mut a = acc_for_task.lock().unwrap();
                         a.status = AccountStatus::Error(friendly_err);
                         return;
@@ -482,6 +508,7 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                 }
             }
             logger::log_success(&format!("[{}] Steam connection established! Hour boosting active.", username));
+            crate::discord::notify_status_change(&username, &AccountStatus::Boosting);
             debug_log::log_packet(&username, PacketDirection::Inbound, "Login::Success", "Steam session opened", PacketCategory::Session);
 
             let my_steam_id = u64::from(connection.steam_id());
@@ -631,11 +658,13 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                 debug_log::log_packet(&username, PacketDirection::Outbound, "FriendMessages.GetActiveMessageSessions#1", "Chat session opened", PacketCategory::Chat);
             }
 
-            // İlk envanter kontrolü
+            // İlk envanter kontrolü (yedek proxy fallback destekli)
             let inv_user = username.clone();
             let inv_proxy = proxy_url.clone();
+            let inv_backup = backup_proxy_url.clone();
             tokio::spawn(async move {
-                crate::inventory::check_inventory_tracker(inv_user, my_steam_id, inv_proxy).await;
+                let chosen = crate::inventory::pick_working_proxy(inv_proxy, inv_backup).await;
+                crate::inventory::check_inventory_tracker(inv_user, my_steam_id, chosen).await;
             });
 
             let mut interval = tokio::time::interval_at(
@@ -987,6 +1016,30 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                     // 7. 60 saniyelik Keepalive, Zamanlayıcı, Hedef Saat, Ücretsiz Oyun & Başlık Döngüsü
                     _ = interval.tick() => {
                         let global_settings = crate::data::get_global_settings();
+
+                        // Per-account scheduled secondary game profile preset check
+                        if game_preset_enabled && !preset_games.is_empty() {
+                            let now_hour = chrono::Timelike::hour(&Local::now()) as u8;
+                            let want_preset = is_within_schedule(preset_start_hour, preset_end_hour, now_hour);
+                            if want_preset != active_preset_window {
+                                active_preset_window = want_preset;
+                                current_games = if want_preset { preset_games.clone() } else { base_games.clone() };
+                                if !is_paused_for_game && !is_paused_for_schedule {
+                                    let h = { acc_for_task.lock().unwrap().hours_boosted };
+                                    let (s_msg, g_msg) = build_presence(&current_games, &current_title, current_persona, h);
+                                    status_msg = s_msg;
+                                    games_msg = g_msg;
+                                    let _ = connection.send(status_msg.clone()).await;
+                                    let _ = connection.send(games_msg.clone()).await;
+                                    logger::log_info(&format!(
+                                        "[{}] 🎮 Game profile switched -> {} ({} games)",
+                                        username,
+                                        if want_preset { "Scheduled Preset" } else { "Default" },
+                                        current_games.len()
+                                    ));
+                                }
+                            }
+                        }
 
                         // Scheduler (saat aralığı) kontrolü
                         if global_settings.enable_scheduler {
@@ -1409,10 +1462,26 @@ async fn process_card_drop(
     }
 
     if global_settings.telegram_notify_cards {
-        crate::telegram::send_telegram_alert(&format!(
-            "🃏 *[Trading Card Dropped!]* [{}]\n🎮 *Game:* {}\n💎 *Card:* {}\n💰 *Market Price:* {}",
-            username, game_name, final_card, final_price
-        ));
+        let total_profit_str = crate::telegram::get_runtime_accounts()
+            .iter()
+            .filter_map(|arc| arc.lock().ok())
+            .find(|a| (my_steam_id > 0 && a.steam_id == my_steam_id) || a.username == username)
+            .map(|a| format!("${:.2}", a.total_net_earned.max(0.0)))
+            .unwrap_or_else(|| "$0.00".to_string());
+        let tpl = if global_settings.telegram_card_template.trim().is_empty() {
+            "🃏 *[Trading Card Dropped!]* [{account}]\n🎮 *Game:* {game}\n💎 *Card:* {card}\n💰 *Market Price:* {price}"
+        } else {
+            global_settings.telegram_card_template.as_str()
+        };
+        let msg = crate::data::format_notification_template(
+            tpl,
+            &username,
+            &game_name,
+            &final_card,
+            &final_price,
+            &total_profit_str,
+        );
+        crate::telegram::send_telegram_alert(&msg);
     }
 }
 

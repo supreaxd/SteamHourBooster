@@ -651,7 +651,12 @@ async fn handle_bot_command(command: &str) -> (String, Option<String>, Option<Va
 `/accounts` — List all accounts\n\
 `/addaccount <username> | <password>` — Add Steam account\n\
 `/switch <account>` — Set default account\n\
-`/qr [account]` — Send QR login image",
+`/qr [account]` — Send QR login image\n\n\
+💼 *Market & Trade*\n\
+`/prices` — Cached inventory values\n\
+`/locks` — Locked & Whitelisted items\n\
+`/consolidate` — Consolidate duplicate items\n\
+`/acceptgifts` — Accept free gift offers",
                 "🤖 *SupBooster — Komut Listesi*\n\n\
 📌 *Temel*\n\
 `/start` — Botu başlatır\n\
@@ -674,7 +679,12 @@ async fn handle_bot_command(command: &str) -> (String, Option<String>, Option<Va
 `/accounts` — Kayıtlı hesapları listeler\n\
 `/addaccount <kullanıcı adı> | <şifre>` — Steam hesabı ekler\n\
 `/switch <hesap>` — Varsayılan hesabı seçer\n\
-`/qr [hesap]` — QR giriş görseli gönderir",
+`/qr [hesap]` — QR giriş görseli gönderir\n\n\
+💼 *Pazar & Takas*\n\
+`/prices` — Envanter değer özeti\n\
+`/locks` — Kilitli & Whitelist öğeler\n\
+`/consolidate` — Kopya eşyaları ana hesaba toplar\n\
+`/acceptgifts` — Boş hediye takaslarını kabul eder",
                 "🤖 *SupBooster — Список команд*\n\n\
 📌 *Основные*\n\
 `/start` — Запуск бота\n\
@@ -697,7 +707,12 @@ async fn handle_bot_command(command: &str) -> (String, Option<String>, Option<Va
 `/accounts` — Список всех аккаунтов\n\
 `/addaccount <логин> | <пароль>` — Добавить аккаунт Steam\n\
 `/switch <аккаунт>` — Выбрать аккаунт по умолчанию\n\
-`/qr [аккаунт]` — Отправить QR-код для входа",
+`/qr [аккаунт]` — Отправить QR-код для входа\n\n\
+💼 *Маркет и обмен*\n\
+`/prices` — Стоимость инвентаря\n\
+`/locks` — Блокировки и Whitelist\n\
+`/consolidate` — Собрать дубликаты на основу\n\
+`/acceptgifts` — Принять входящие подарки",
             ).to_string();
             (msg, None, None)
         }
@@ -1298,6 +1313,149 @@ async fn handle_bot_command(command: &str) -> (String, Option<String>, Option<Va
                 reply.push_str(&format!("• *{}* — `{}`\n  `/add_game {}`\n", name, id, id));
             }
             (reply, None, None)
+        }
+
+        "/prices" => {
+            let accounts = get_runtime_accounts();
+            let cur = get_global_settings().display_currency;
+            if accounts.is_empty() {
+                return ("ℹ️ No accounts configured.".to_string(), None, None);
+            }
+            let mut out = format!("💲 *Inventory Values ({})*\n\n", cur.code());
+            let mut grand_usd = 0.0_f64;
+            for arc in accounts {
+                let (uname, sid) = {
+                    let a = arc.lock().unwrap();
+                    (a.username.clone(), a.steam_id)
+                };
+                if sid == 0 {
+                    out.push_str(&format!("• `{}` — no SteamID\n", uname));
+                    continue;
+                }
+                let inv = crate::inventory::get_cached_detailed_inventory(sid);
+                let val_usd: f64 = inv.iter().filter(|i| i.marketable).filter_map(|i| i.market_price).sum();
+                grand_usd += val_usd;
+                out.push_str(&format!("• *{}*: {} items (~{})\n", uname, inv.len(), cur.format_usd(val_usd)));
+            }
+            out.push_str(&format!("\n💰 *Total*: {}", cur.format_usd(grand_usd)));
+            (out, None, None)
+        }
+
+        "/locks" => {
+            let settings = get_global_settings();
+            let mut msg = format!(
+                "🔒 *Item Lock Rules*\n• Whitelist Only: *{}*\n• Locked Names: *{}*\n• Locked Assets: *{}*\n• Whitelist Names: *{}*\n",
+                if settings.whitelist_enabled { "ON" } else { "OFF" },
+                settings.locked_market_hash_names.len(),
+                settings.locked_asset_ids.len(),
+                settings.whitelist_market_hash_names.len()
+            );
+            if !settings.locked_market_hash_names.is_empty() {
+                msg.push_str("\n🔒 Blacklist:\n");
+                for name in settings.locked_market_hash_names.iter().take(15) {
+                    msg.push_str(&format!("• `{}`\n", name));
+                }
+            }
+            if !settings.whitelist_market_hash_names.is_empty() {
+                msg.push_str("\n✅ Whitelist:\n");
+                for name in settings.whitelist_market_hash_names.iter().take(15) {
+                    msg.push_str(&format!("• `{}`\n", name));
+                }
+            }
+            (msg, None, None)
+        }
+
+        "/consolidate" => {
+            let settings = get_global_settings();
+            let main_sid = settings.auto_send_main_steam_id;
+            if main_sid == 0 {
+                return (
+                    pick(
+                        lang,
+                        "⚠️ No Target Main SteamID set. Select Main Account in Trade & Balance tab first.",
+                        "⚠️ Hedef Ana Hesap (SteamID) ayarlı değil. Önce Trade & Balance sekmesinden seçin.",
+                        "⚠️ Не задан основной аккаунт SteamID.",
+                    ).to_string(),
+                    None,
+                    None,
+                );
+            }
+            let trade_url = if settings.auto_send_main_trade_url.trim().is_empty() {
+                None
+            } else {
+                Some(settings.auto_send_main_trade_url.clone())
+            };
+            let accounts = get_runtime_accounts();
+            let mut total_chunks = 0usize;
+            let mut total_items = 0usize;
+            for arc in accounts {
+                let (uname, sid, tok, prx, b_prx, id_sec) = {
+                    let a = arc.lock().unwrap();
+                    (a.username.clone(), a.steam_id, a.refresh_token.clone(), a.proxy.clone(), a.backup_proxy.clone(), a.identity_secret.clone())
+                };
+                if sid == 0 || sid == main_sid || tok.is_none() {
+                    continue;
+                }
+                let eff_prx = crate::inventory::pick_effective_proxy(prx.as_deref(), b_prx.as_deref(), &settings);
+                let inv = crate::inventory::fetch_detailed_inventory(sid, eff_prx.clone()).await;
+                let report = crate::trade_rules::find_duplicate_items_for_account(&inv, &settings, settings.trade_keep_min_copies.max(1));
+                let dup_set: std::collections::HashSet<String> = report.duplicate_asset_ids.into_iter().collect();
+                let items: Vec<_> = inv.into_iter().filter(|it| dup_set.contains(&it.asset_id)).collect();
+                if items.is_empty() {
+                    continue;
+                }
+                let res = crate::inventory::execute_consolidate_trade_chunked(
+                    uname,
+                    format!("Main ({})", main_sid),
+                    main_sid,
+                    trade_url.clone(),
+                    items,
+                    tok,
+                    eff_prx,
+                    id_sec,
+                    settings.trade_chunk_size,
+                    Some(&settings),
+                )
+                .await;
+                total_chunks += res.summary.succeeded_chunks;
+                total_items += res.summary.total_items_sent;
+            }
+            (
+                format!("📦 Duplicate Consolidation complete: {} chunk(s) OK, {} item(s) sent.", total_chunks, total_items),
+                None,
+                None,
+            )
+        }
+
+        "/acceptgifts" => {
+            let settings = get_global_settings();
+            let api_k = if settings.steam_web_api_key.trim().is_empty() {
+                None
+            } else {
+                Some(settings.steam_web_api_key.clone())
+            };
+            let accounts = get_runtime_accounts();
+            let mut acc_count = 0usize;
+            let mut seen_count = 0usize;
+            for arc in accounts {
+                let (uname, tok, prx, b_prx) = {
+                    let a = arc.lock().unwrap();
+                    (a.username.clone(), a.refresh_token.clone(), a.proxy.clone(), a.backup_proxy.clone())
+                };
+                if tok.as_deref().map(|t| t.trim().is_empty()).unwrap_or(true) {
+                    continue;
+                }
+                let eff_prx = crate::inventory::pick_effective_proxy(prx.as_deref(), b_prx.as_deref(), &settings);
+                if let Ok((a_n, s_n)) = crate::inventory::fetch_and_accept_gift_offers(&uname, tok, eff_prx, api_k.clone()).await {
+                    acc_count += a_n;
+                    seen_count += s_n;
+                }
+            }
+            (
+                format!("🎁 Incoming offers scanned: {} | Free gift offers accepted: {}", seen_count, acc_count),
+                None,
+                None,
+            )
         }
 
         // ─────────────────────────────────────────────────────────────

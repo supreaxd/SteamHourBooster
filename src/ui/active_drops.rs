@@ -235,7 +235,8 @@ impl ActiveDropsView {
                             egui::Frame::none()
                                 .fill(Color32::from_rgba_unmultiplied(35, 25, 10, 220))
                                 .rounding(Rounding::same(12.0))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 170, 40)))
+                                .stroke(Stroke::NONE)
+                                .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(255, 170, 40, 55)))
                                 .inner_margin(egui::Margin::symmetric(10.0, 3.5))
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(format!("🃏 {} {}", drop.remaining_cards, strings.badge_cards_left)).font(FontId::proportional(11.5)).color(Color32::from_rgb(255, 195, 60)).strong());

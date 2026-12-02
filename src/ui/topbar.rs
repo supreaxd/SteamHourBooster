@@ -53,15 +53,19 @@ impl TopBar {
                     Some(c) => RichText::new(icon).font(FontId::proportional(14.0)).color(c),
                     None => RichText::new(icon).font(FontId::proportional(14.0)),
                 };
-                ui.add(
-                    egui::Button::new(txt)
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::splat(28.0)),
-                )
-                .on_hover_text(tip)
-                .clicked()
+                ui.scope(|ui| {
+                    ui.spacing_mut().button_padding = Vec2::splat(4.0);
+                    ui.add(
+                        egui::Button::new(txt)
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::splat(28.0)),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                })
+                .inner
             };
 
             if icon_btn(ui, "▶", strings.btn_start_all, Some(Color32::from_rgb(90, 220, 130))) {
@@ -98,6 +102,7 @@ impl TopBar {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding = Vec2::splat(4.0);
                 ui.add_space(4.0);
                 if ui
                     .add(

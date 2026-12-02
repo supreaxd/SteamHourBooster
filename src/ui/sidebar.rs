@@ -2,8 +2,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, FontId, Pos2, Response, RichText, Rounding, Sense, Stroke, Ui, Vec2};
 use crate::data::{Account, AccountStatus, CustomThemeColors, ThemeMode};
 use crate::i18n::Strings;
-use crate::inventory::get_cached_active_drops;
-use crate::ui::components::{muted_text, prism_brand_badge, prism_progress_bar};
+use crate::ui::components::{muted_text, prism_brand_badge};
 use crate::updater::{UpdateManager, UpdateState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,21 +48,6 @@ impl Sidebar {
         let sidebar_clip = ui.clip_rect();
         if *theme_mode == ThemeMode::HyperGlass {
             crate::ui::backdrop::clear_sidebar_lens_report(ui.ctx());
-        }
-
-        let mut active_accounts = 0usize;
-        let mut total_drops_left = 0u32;
-        for arc in accounts {
-            if let Ok(a) = arc.lock() {
-                if matches!(a.status, AccountStatus::Boosting) {
-                    active_accounts += 1;
-                }
-                if a.steam_id != 0 {
-                    for d in get_cached_active_drops(a.steam_id) {
-                        total_drops_left += d.remaining_cards;
-                    }
-                }
-            }
         }
 
         let inner_w = ui.available_width();
@@ -277,6 +261,7 @@ impl Sidebar {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().button_padding = Vec2::splat(4.0);
                             ui.add_space(4.0);
                             let is_settings = *current_tab == NavTab::Settings;
                             let settings_col = if is_settings {
@@ -291,7 +276,7 @@ impl Sidebar {
                                     .font(FontId::proportional(14.0))
                                     .color(settings_col),
                             )
-                            .min_size(Vec2::splat(26.0));
+                            .min_size(Vec2::splat(28.0));
                             if ui.add(settings_btn).on_hover_text(strings.tab_settings).clicked() {
                                 *current_tab = NavTab::Settings;
                             }
@@ -303,7 +288,7 @@ impl Sidebar {
                                 ThemeMode::System => "💻",
                             };
                             if ui
-                                .add(egui::Button::new(RichText::new(theme_icon).font(FontId::proportional(13.0))).min_size(Vec2::splat(26.0)))
+                                .add(egui::Button::new(RichText::new(theme_icon).font(FontId::proportional(13.0))).min_size(Vec2::splat(28.0)))
                                 .on_hover_text(strings.pick("Cycle Theme", "Temayı Değiştir", "Сменить тему"))
                                 .clicked()
                             {
@@ -318,76 +303,7 @@ impl Sidebar {
                         });
                     },
                 );
-
-                ui.add_space(26.0);
-
-                // Live Boosting / Card Drops Summary Box (narrower, shifted 10px up & 5px left, high contrast)
-                let card_stroke = if *theme_mode == ThemeMode::HyperGlass {
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38))
-                } else if *theme_mode == ThemeMode::Light {
-                    Stroke::new(1.0_f32, Color32::from_rgb(200, 210, 224))
-                } else {
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36))
-                };
-                let card_fill = if *theme_mode == ThemeMode::Light {
-                    Color32::from_rgb(232, 238, 246)
-                } else if *theme_mode == ThemeMode::HyperGlass {
-                    let a = (crate::ui::theme::hyperglass_bar_wash(colors.hg_surface) * 255.0 * 0.55).round().clamp(16.0, 200.0) as u8;
-                    Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], a)
-                } else {
-                    Color32::from_rgba_unmultiplied(18, 22, 34, 90)
-                };
-                let title_col = if *theme_mode == ThemeMode::Light {
-                    Color32::from_rgb(30, 38, 50)
-                } else {
-                    Color32::from_rgb(210, 224, 242)
-                };
-                let val_col = if *theme_mode == ThemeMode::Light {
-                    Color32::from_rgb(12, 16, 22)
-                } else {
-                    Color32::WHITE
-                };
-
-                ui.horizontal(|ui| {
-                    ui.add_space(5.0);
-                    let _box_resp = egui::Frame::none()
-                        .fill(card_fill)
-                        .stroke(card_stroke)
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(egui::Margin::same(8.0))
-                        .show(ui, |ui| {
-                            ui.set_width((inner_w - 58.0).max(105.0));
-                            ui.label(
-                                RichText::new(strings.pick("ACTIVE BOOST / DROPS", "AKTİF KASMA / KART", "АКТИВНЫЙ БУСТ"))
-                                    .font(FontId::proportional(9.5))
-                                    .color(title_col)
-                                    .strong(),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {} · {} {}",
-                                    active_accounts,
-                                    strings.pick("acc", "hesap", "акк"),
-                                    total_drops_left,
-                                    strings.pick("drops", "kart", "дроп.")
-                                ))
-                                .font(FontId::proportional(12.5))
-                                .color(val_col)
-                                .strong(),
-                            );
-                            ui.add_space(5.0);
-                            let frac = if accounts.is_empty() {
-                                0.0
-                            } else {
-                                active_accounts as f32 / accounts.len() as f32
-                            };
-                            prism_progress_bar(ui, frac, ui.available_width(), 4.0, accent);
-                        });
-                    if *theme_mode == ThemeMode::HyperGlass {
-                        crate::ui::theme::ThemeEngine::paint_liquid_refraction(ui.painter(), _box_resp.response.rect, 12.0);
-                    }
-                });
+                ui.add_space(6.0);
             });
         });
 
@@ -407,8 +323,11 @@ fn draw_prism_nav_item(
     text_color: Color32,
 ) -> Response {
     let desired_size = Vec2::new((ui.available_width() - 10.0).max(120.0), 30.0);
-    let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
-    let rect = rect.translate(Vec2::new(5.0, 0.0));
+    let (raw_rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
+    let rect = crate::ui::components::snap_rect_to_pixels(
+        raw_rect.translate(Vec2::new(5.0, 0.0)),
+        ui.ctx().pixels_per_point(),
+    );
 
     if ui.is_rect_visible(rect) {
         let is_hovered = response.hovered();
@@ -416,17 +335,11 @@ fn draw_prism_nav_item(
 
         if is_active {
             let fill = if theme_mode == ThemeMode::HyperGlass {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 18)
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28)
             } else {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if is_light { 34 } else { 42 })
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if is_light { 36 } else { 48 })
             };
-            let stroke_alpha = if theme_mode == ThemeMode::HyperGlass { 75 } else { 140 };
-            ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
-            ui.painter().rect_stroke(
-                rect,
-                Rounding::same(8.0),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), stroke_alpha)),
-            );
+            ui.painter().rect_filled(rect, Rounding::same(9.0), fill);
         } else if is_hovered {
             let hover_fill = if is_light {
                 Color32::from_rgb(218, 224, 234)

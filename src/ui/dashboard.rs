@@ -17,6 +17,7 @@ enum DashFilter {
 
 pub struct DashboardView {
     filter: DashFilter,
+    game_search: String,
     expanded_accounts: HashSet<u64>,
     is_claiming_free: Arc<AtomicBool>,
     free_claim_msg: Arc<Mutex<Option<String>>>,
@@ -26,6 +27,7 @@ impl DashboardView {
     pub fn new() -> Self {
         Self {
             filter: DashFilter::All,
+            game_search: String::new(),
             expanded_accounts: HashSet::new(),
             is_claiming_free: Arc::new(AtomicBool::new(false)),
             free_claim_msg: Arc::new(Mutex::new(None)),
@@ -155,6 +157,53 @@ impl DashboardView {
                         ctx.request_repaint();
                     });
                 }
+
+                if ui
+                    .button(strings.pick("🧭 Discovery Queue", "🧭 Keşif Kuyruğu", "🧭 Очередь"))
+                    .on_hover_text(strings.pick(
+                        "Auto-complete Steam Discovery Queue across all QR-authenticated accounts (useful during Steam Sales for event cards)",
+                        "QR girişi yapılmış tüm hesaplarda Steam Keşif Kuyruğunu otomatik tamamlar (İndirim etkinlik kartları için)",
+                        "Автоматически пройти список рекомендаций Steam на всех аккаунтах с токеном",
+                    ))
+                    .clicked()
+                    && !claiming
+                {
+                    let flag = self.is_claiming_free.clone();
+                    flag.store(true, Ordering::SeqCst);
+                    let msg_arc = self.free_claim_msg.clone();
+                    let ctx = ui.ctx().clone();
+                    let accs: Vec<_> = accounts
+                        .iter()
+                        .filter_map(|arc| {
+                            arc.lock().ok().and_then(|a| {
+                                if a.refresh_token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false) {
+                                    Some((a.username.clone(), a.refresh_token.clone(), a.proxy.clone()))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .collect();
+                    crate::steam::get_runtime().spawn(async move {
+                        let mut done_acc = 0usize;
+                        let mut apps_tot = 0usize;
+                        for (uname, tok, prx) in accs {
+                            if let Ok(n) = crate::free_games::complete_discovery_queue(&uname, tok.as_deref(), prx.as_deref()).await {
+                                done_acc += 1;
+                                apps_tot += n;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        }
+                        if let Ok(mut l) = msg_arc.lock() {
+                            *l = Some(format!(
+                                "Discovery Queue finished across {} account(s) ({} apps cleared).",
+                                done_acc, apps_tot
+                            ));
+                        }
+                        flag.store(false, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    });
+                }
             });
         });
 
@@ -204,8 +253,9 @@ impl DashboardView {
                 .map(|(_, name)| name)
                 .unwrap_or_else(|| "–".to_string());
 
+            let cur = crate::data::get_global_settings().display_currency;
             ThemeEngine::card_frame(theme_mode, colors).show(ui, |ui| {
-                ui.label(RichText::new(strings.pick("📊 Account Statistics", "📊 Hesap İstatistikleri", "📊 Статистика аккаунтов")).font(FontId::proportional(13.0)).strong());
+                ui.label(RichText::new(strings.pick("📊 Account Statistics & Profit Overview", "📊 Hesap İstatistikleri & Kazanç Özeti", "📊 Статистика аккаунтов и прибыль")).font(FontId::proportional(13.0)).strong());
                 ui.add_space(6.0);
                 ui.columns(4, |cols| {
                     cols[0].vertical(|ui| {
@@ -218,17 +268,31 @@ impl DashboardView {
                     });
                     cols[2].vertical(|ui| {
                         ui.label(RichText::new(strings.pick("Gross Earned", "Brüt Kazanç", "Валовый заработок")).font(FontId::proportional(10.0)).color(muted));
-                        ui.label(RichText::new(format!("${:.2}", total_gross)).font(FontId::proportional(16.0)).strong().color(Color32::from_rgb(255, 185, 60)));
+                        ui.label(RichText::new(cur.format_usd(total_gross)).font(FontId::proportional(16.0)).strong().color(Color32::from_rgb(255, 185, 60)));
                     });
                     cols[3].vertical(|ui| {
                         ui.label(RichText::new(strings.pick("Net Earned", "Net Kazanç", "Чистый заработок")).font(FontId::proportional(10.0)).color(muted));
-                        ui.label(RichText::new(format!("${:.2}", total_net)).font(FontId::proportional(16.0)).strong().color(Color32::from_rgb(90, 215, 120)));
+                        ui.label(RichText::new(cur.format_usd(total_net)).font(FontId::proportional(16.0)).strong().color(Color32::from_rgb(90, 215, 120)));
                     });
                 });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(strings.pick("Top Boosted Game", "En Çok Boostlenen Oyun", "Топ игра по бусту")).font(FontId::proportional(10.0)).color(muted));
+                let trade_hist = crate::data::get_trade_history();
+                let trade_ok = trade_hist.iter().filter(|h| h.status != "Error").map(|h| h.item_count).sum::<usize>();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(strings.pick("Top Boosted Game:", "En Çok Boostlenen Oyun:", "Топ игра:")).font(FontId::proportional(10.5)).color(muted));
                     ui.label(RichText::new(top_game).font(FontId::proportional(12.0)).strong());
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "📦 {}: {} ({} {})",
+                            strings.pick("Recent Trade Batches", "Son Takas Toplamları", "Недавние обмены"),
+                            trade_hist.len(),
+                            trade_ok,
+                            strings.pick("items transferred", "öğe aktarıldı", "предм. передано")
+                        ))
+                        .font(FontId::proportional(10.5))
+                        .color(muted),
+                    );
                 });
             });
 
@@ -267,14 +331,18 @@ impl DashboardView {
                         };
 
                         ui.vertical(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_width, graph_height), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, Rounding::same(4.0), Color32::from_rgba_unmultiplied(255, 255, 255, 8));
-                            let fill_rect = egui::Rect::from_min_max(
-                                egui::pos2(rect.min.x, rect.max.y - (graph_height * bar_fill)),
-                                rect.max,
+                            let ppp = ui.ctx().pixels_per_point();
+                            let (raw_rect, _) = ui.allocate_exact_size(Vec2::new(bar_width, graph_height), egui::Sense::hover());
+                            let rect = crate::ui::components::snap_rect_to_pixels(raw_rect, ppp);
+                            ui.painter().rect_filled(rect, Rounding::same(6.0), Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+                            let fill_rect = crate::ui::components::snap_rect_to_pixels(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(rect.min.x, rect.max.y - (graph_height * bar_fill)),
+                                    rect.max,
+                                ),
+                                ppp,
                             );
-                            ui.painter().rect_filled(fill_rect, Rounding::same(4.0), bar_color);
-                            ui.painter().rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)));
+                            ui.painter().rect_filled(fill_rect, Rounding::same(6.0), bar_color);
                             ui.add_space(4.0);
                             ui.label(RichText::new(uname).font(FontId::proportional(10.0)).strong());
                             ui.label(RichText::new(format!("{:.1}h", hours_boosted)).font(FontId::proportional(9.0)).color(muted));
@@ -292,11 +360,25 @@ impl DashboardView {
             ui.add_space(12.0);
 
             // ─── PRISM HORIZONTAL ACCOUNT / PARALLEL BOOST LIST ───
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(strings.pick("🎮 Quick Game Filter:", "🎮 Hızlı Oyun Filtresi:", "🎮 Фильтр игр:")).font(FontId::proportional(11.5)).color(muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.game_search)
+                        .hint_text(strings.pick("Filter by game name or AppID...", "Oyun adı veya AppID ile filtrele...", "Название игры или AppID..."))
+                        .desired_width(220.0),
+                );
+                if !self.game_search.is_empty() && ui.small_button("✕").clicked() {
+                    self.game_search.clear();
+                }
+            });
+            ui.add_space(6.0);
+
             let q = global_search.trim().to_lowercase();
+            let gq = self.game_search.trim().to_lowercase();
             let mut shown = 0usize;
 
             for arc in accounts {
-                let (username, id, status, hours, custom_title, games, steam_id) = {
+                let (username, id, status, hours, custom_title, games, steam_id, proxy_opt) = {
                     let a = arc.lock().unwrap();
                     (
                         a.username.clone(),
@@ -306,6 +388,7 @@ impl DashboardView {
                         a.custom_title.clone(),
                         a.games.clone(),
                         a.steam_id,
+                        a.proxy.clone(),
                     )
                 };
 
@@ -319,6 +402,12 @@ impl DashboardView {
                 if !q.is_empty()
                     && !username.to_lowercase().contains(&q)
                     && !games.iter().any(|g| g.name.to_lowercase().contains(&q) || g.app_id.to_string().contains(&q))
+                {
+                    continue;
+                }
+
+                if !gq.is_empty()
+                    && !games.iter().any(|g| g.name.to_lowercase().contains(&gq) || g.app_id.to_string().contains(&gq))
                 {
                     continue;
                 }
@@ -409,6 +498,38 @@ impl DashboardView {
                                     ui.close_menu();
                                 }
                             });
+
+                            if steam_id != 0 {
+                                if ui
+                                    .small_button("🃏")
+                                    .on_hover_text(strings.pick("Scan Card Drops", "Kartları Tara", "Сканировать дропы"))
+                                    .clicked()
+                                {
+                                    let prx = proxy_opt.clone();
+                                    let u = username.clone();
+                                    let ctx_c = ui.ctx().clone();
+                                    crate::steam::get_runtime().spawn(async move {
+                                        let drops = crate::inventory::fetch_active_drops(steam_id, prx).await;
+                                        crate::inventory::set_cached_active_drops(steam_id, drops.clone());
+                                        crate::logger::log_info(&format!("[{}] 🃏 Quick Drop Scan: {} game(s) with drops", u, drops.len()));
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                                if ui
+                                    .small_button("🔄")
+                                    .on_hover_text(strings.pick("Refresh Inventory", "Envanteri Yenile", "Обновить инвентарь"))
+                                    .clicked()
+                                {
+                                    let prx = proxy_opt.clone();
+                                    let u = username.clone();
+                                    let ctx_c = ui.ctx().clone();
+                                    crate::steam::get_runtime().spawn(async move {
+                                        let items = crate::inventory::fetch_detailed_inventory(steam_id, prx).await;
+                                        crate::logger::log_info(&format!("[{}] 🔄 Quick Inventory Sync: {} items", u, items.len()));
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            }
 
                             ui.add_space(6.0);
                             ui.label(RichText::new(format!("{:.1}h", hours)).font(FontId::proportional(12.5)).strong());

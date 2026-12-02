@@ -194,3 +194,90 @@ pub async fn find_all_claimable_free_games() -> FreeGamesScanResult {
         plus_one_free,
     }
 }
+
+/// Automatically walks up to 3 Steam Discovery Queues using a logged-in account's refresh token
+/// (useful for claiming seasonal Steam Sale event trading cards across accounts).
+pub async fn complete_discovery_queue(
+    username: &str,
+    refresh_token: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<usize, String> {
+    let token = refresh_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "QR / refresh token required for Discovery Queue".to_string())?;
+
+    let (session_id, steam_login_secure) =
+        crate::inventory::get_steam_web_session(token, proxy_url).await?;
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .timeout(Duration::from_secs(12));
+    if let Some(p_str) = proxy_url.filter(|p| !p.trim().is_empty()) {
+        if let Ok(prx) = reqwest::Proxy::all(p_str) {
+            builder = builder.proxy(prx);
+        }
+    }
+    let client = builder.build().map_err(|e| format!("HTTP error: {}", e))?;
+    let cookie = format!("sessionid={}; steamLoginSecure={};", session_id, steam_login_secure);
+
+    let mut cleared_total = 0usize;
+    for queue_pass in 0..3 {
+        let gen_body = format!(
+            "sessionid={}&queuetype=0",
+            crate::data::urlencoding_encode(&session_id)
+        );
+        let resp = client
+            .post("https://store.steampowered.com/explore/generatenewdiscoveryqueue")
+            .header("Cookie", &cookie)
+            .header("Referer", "https://store.steampowered.com/explore/")
+            .header("Origin", "https://store.steampowered.com")
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            .body(gen_body)
+            .send()
+            .await
+            .map_err(|e| format!("Discovery queue request failed: {}", e))?;
+
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Discovery queue JSON error: {}", e))?;
+        let queue_ids: Vec<u64> = json
+            .get("queue")
+            .and_then(|q| q.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+            .unwrap_or_default();
+
+        if queue_ids.is_empty() {
+            break;
+        }
+
+        for app_id in queue_ids {
+            let clear_body = format!(
+                "appid_to_clear_from_queue={}&sessionid={}",
+                app_id,
+                crate::data::urlencoding_encode(&session_id)
+            );
+            let _ = client
+                .post("https://store.steampowered.com/app/10")
+                .header("Cookie", &cookie)
+                .header("Referer", &format!("https://store.steampowered.com/app/{}", app_id))
+                .header("Origin", "https://store.steampowered.com")
+                .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                .body(clear_body)
+                .send()
+                .await;
+            cleared_total += 1;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+        logger::log_info(&format!(
+            "🧭 [{}] Completed Discovery Queue pass #{} ({} apps checked total)",
+            username,
+            queue_pass + 1,
+            cleared_total
+        ));
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+
+    Ok(cleared_total)
+}

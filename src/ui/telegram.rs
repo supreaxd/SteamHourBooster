@@ -56,7 +56,8 @@ impl BotView {
                     egui::Frame::none()
                         .fill(Color32::from_rgba_unmultiplied(16, 24, 20, 220))
                         .rounding(Rounding::same(12.0))
-                        .stroke(Stroke::new(1.0_f32, border_color))
+                        .stroke(Stroke::NONE)
+                        .shadow(crate::ui::components::soft_subtle_shadow(Color32::from_rgba_unmultiplied(border_color.r(), border_color.g(), border_color.b(), 60)))
                         .inner_margin(egui::Margin::symmetric(10.0, 3.5))
                         .show(ui, |ui| {
                             ui.label(RichText::new(status_text).font(FontId::proportional(11.5)).color(text_color).strong());
@@ -183,6 +184,44 @@ impl BotView {
                 RichText::new(strings.pick("📊 Status Changes", "📊 Durum Değişiklikleri", "📊 Изменения статуса"))
                     .font(FontId::proportional(12.5)),
             );
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // --- Custom Notification Templates ---
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(strings.pick(
+                        "🎨 Custom Notification Templates",
+                        "🎨 Kişiselleştirilebilir Bildirim Şablonları",
+                        "🎨 Шаблоны уведомлений",
+                    ))
+                    .font(FontId::proportional(13.5))
+                    .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(strings.pick("↺ Reset Defaults", "↺ Varsayılana Dön", "↺ Сбросить")).clicked() {
+                        settings.telegram_card_template = "🃏 Card Drop!\nAccount: {account}\nGame: {game}\nCard: {card}\nPrice: {price}\nTotal Profit: {total_profit}".to_string();
+                        settings.discord_card_template = "🃏 **{account}** dropped **{card}** in *{game}* ({price}) · Profit: {total_profit}".to_string();
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(strings.pick(
+                    "Placeholders: {account}, {game}, {card}, {price}, {total_profit}",
+                    "Etiketler: {account}, {game}, {card}, {price}, {total_profit}",
+                    "Теги: {account}, {game}, {card}, {price}, {total_profit}",
+                ))
+                .font(FontId::proportional(10.5))
+                .color(Color32::from_rgb(120, 150, 185)),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(strings.pick("Telegram Template:", "Telegram Şablonu:", "Шаблон Telegram:")).font(FontId::proportional(11.5)));
+            ui.add(egui::TextEdit::multiline(&mut settings.telegram_card_template).desired_rows(3).desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+            ui.label(RichText::new(strings.pick("Discord Template:", "Discord Şablonu:", "Шаблон Discord:")).font(FontId::proportional(11.5)));
+            ui.add(egui::TextEdit::singleline(&mut settings.discord_card_template).desired_width(f32::INFINITY));
 
             ui.add_space(14.0);
 
