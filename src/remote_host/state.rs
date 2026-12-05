@@ -292,7 +292,12 @@ fn now_label() -> String {
 }
 
 pub fn rotate_pair_code() -> String {
-    let code = format!("{:06}", random_number() % 1_000_000);
+    // Test hook: a fixed code makes end-to-end pairing reproducible in CI and
+    // on devices. Ignored unless it is exactly six digits.
+    let code = match std::env::var("SUPBOOST_PAIR_CODE") {
+        Ok(value) if value.len() == 6 && value.chars().all(|c| c.is_ascii_digit()) => value,
+        _ => format!("{:06}", random_number() % 1_000_000),
+    };
     if let Ok(mut pair) = pair_cell().lock() {
         pair.code = Some(code.clone());
         pair.created_at = Some(Instant::now());

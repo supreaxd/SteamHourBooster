@@ -360,6 +360,15 @@ fn dispatch(method: &str, params: &Value, auth: &Auth) -> Result<Value, protocol
             audit(auth, method, params);
             Ok(result)
         }
+        "accounts.transfer" => {
+            // Exports Steam session tokens (never passwords) so the paired
+            // phone can import the accounts. Restricted to full-scope devices.
+            require(auth, "full")?;
+            let id = params.get("id").and_then(Value::as_u64);
+            let result = service::accounts_transfer(id);
+            audit(auth, method, params);
+            Ok(result)
+        }
         "accounts.update" => {
             require(auth, "accounts")?;
             let id = id_param(params)?;

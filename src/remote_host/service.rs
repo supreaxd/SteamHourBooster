@@ -153,6 +153,58 @@ pub fn accounts_brief() -> Vec<Value> {
         .collect()
 }
 
+/// Full account data for a phone transfer (explicit user action).
+///
+/// Passwords are never exported. The phone logs in with the saved Steam
+/// session token, which is also what QR logins produce, so imported accounts
+/// keep working without the password being known.
+pub fn accounts_transfer(id: Option<u64>) -> Value {
+    let mut accounts = Vec::new();
+    let mut transferable = 0u64;
+    let mut skipped = 0u64;
+    for arc in crate::telegram::get_runtime_accounts() {
+        let Ok(account) = arc.lock() else {
+            continue;
+        };
+        if let Some(want) = id {
+            if account.id != want {
+                continue;
+            }
+        }
+        let token = account
+            .refresh_token
+            .clone()
+            .filter(|token| !token.trim().is_empty());
+        let has_token = token.is_some();
+        if has_token {
+            transferable += 1;
+        } else {
+            skipped += 1;
+        }
+        accounts.push(json!({
+            "id": account.id,
+            "username": account.username.clone(),
+            "custom_title": account.custom_title.clone(),
+            "steam_id": account.steam_id,
+            "persona_name": account.persona_name.clone(),
+            "avatar_url": account.avatar_url.clone(),
+            "refresh_token": token,
+            "shared_secret": account.shared_secret.clone(),
+            "identity_secret": account.identity_secret.clone(),
+            "proxy": account.proxy.clone(),
+            "backup_proxy": account.backup_proxy.clone(),
+            "transferable": has_token,
+            "games": account.games.iter().map(|game| json!({
+                "app_id": game.app_id,
+                "name": game.name,
+                "target_hours": game.target_hours,
+                "boosted_hours": game.boosted_hours,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    json!({"accounts": accounts, "transferable": transferable, "skipped": skipped})
+}
+
 pub fn account_detail(id: u64) -> Option<Value> {
     let view = views().into_iter().find(|view| view.id == id)?;
     let (_, cards, cs2, tf2) = inventory_counts(view.steam_id);

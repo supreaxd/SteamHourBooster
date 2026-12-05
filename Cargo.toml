@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "SupBoost"
-version = "1.5.3"
+version = "1.5.4"
 edition = "2021"
 
 [[bin]]
@@ -80,4 +80,5 @@ winres = "0.1"
 
 [patch.crates-io]
 steam-vent = { path = "crates/steam-vent" }
+
 
