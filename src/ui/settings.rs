@@ -35,6 +35,16 @@ fn hsva_to_rgb_u8(hsva: egui::ecolor::Hsva) -> [u8; 3] {
     ]
 }
 
+fn format_time_of_day(value: f64, _: std::ops::RangeInclusive<usize>) -> String {
+    let total = (value.round().max(0.0) as u32).min(1439);
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn current_minute_of_day() -> u32 {
+    let now = chrono::Local::now();
+    chrono::Timelike::hour(&now) * 60 + chrono::Timelike::minute(&now)
+}
+
 impl SettingsView {
     pub fn new() -> Self {
         let def = CustomThemeColors::dark_default();
@@ -421,6 +431,97 @@ impl SettingsView {
                 ui.separator();
                 ui.add_space(4.0);
 
+                // --- Gece Düşük Performans Modu ---
+                ui.checkbox(
+                    &mut settings.low_perf_night_enabled,
+                    strings.pick(
+                        "🌙 Night Low-Performance Mode",
+                        "🌙 Gece Düşük Performans Modu",
+                        "🌙 Ночной режим низкой производительности",
+                    ),
+                )
+                .on_hover_text(strings.pick(
+                    "Switches the WHOLE system to a 30% CPU power plan during the selected hours. The previous power plan is restored when the mode ends or the app closes.",
+                    "Seçilen saat aralığında TÜM SİSTEMİ %30 CPU sınırlı güç planına geçirir. Mod bitince veya uygulama kapanınca önceki güç planı geri yüklenir.",
+                    "Переключает ВСЮ СИСТЕМУ на план с ограничением CPU 30% в выбранные часы. Предыдущий план восстанавливается по окончании режима или при закрытии приложения.",
+                ));
+                if settings.low_perf_night_enabled {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "In this window the WHOLE SYSTEM switches to a low-performance power plan (CPU max 30%). SupBoost also runs at Idle priority with low disk I/O and EcoQoS. The previous power plan is restored when the mode ends or the app closes.",
+                            "Bu saat aralığında TÜM SİSTEM düşük performans güç planına geçer (CPU üst sınırı %30). SupBoost ayrıca en düşük öncelikte, düşük disk I/O ve EcoQoS ile çalışır. Mod bitince veya uygulama kapanınca önceki güç planı geri yüklenir.",
+                            "В этом окне ВСЯ СИСТЕМА переходит на энергосберегающий план (CPU не выше 30%). SupBoost также работает с минимальным приоритетом, низким дисковым I/O и EcoQoS. Предыдущий план восстанавливается по окончании режима или при закрытии приложения.",
+                        ))
+                        .font(FontId::proportional(10.5))
+                        .color(muted_text(theme_mode)),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(strings.pick("Start:", "Başlangıç:", "Начало:"))
+                                .font(FontId::proportional(11.5)),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.low_perf_start_min, 0..=1425)
+                                .step_by(15.0)
+                                .custom_formatter(format_time_of_day),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(strings.pick("End:", "Bitiş:", "Конец:"))
+                                .font(FontId::proportional(11.5)),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.low_perf_end_min, 0..=1425)
+                                .step_by(15.0)
+                                .custom_formatter(format_time_of_day),
+                        );
+                    });
+                    let active_now = crate::system_priority::is_within_time_window(
+                        settings.low_perf_start_min,
+                        settings.low_perf_end_min,
+                        current_minute_of_day(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if active_now {
+                                strings.pick(
+                                    "● Active now — lowest system priority",
+                                    "● Şu anda aktif — en düşük sistem önceliği",
+                                    "● Активен — минимальный приоритет",
+                                )
+                            } else {
+                                strings.pick(
+                                    "○ Inactive — activates at the start time",
+                                    "○ Şu anda pasif — başlangıç saatinde devreye girer",
+                                    "○ Неактивен — включится в начальное время",
+                                )
+                            })
+                            .font(FontId::proportional(11.0))
+                            .color(if active_now {
+                                Color32::from_rgb(90, 215, 120)
+                            } else {
+                                muted_text(theme_mode)
+                            }),
+                        );
+                        if settings.low_perf_start_min == settings.low_perf_end_min {
+                            ui.label(
+                                RichText::new(strings.pick(
+                                    "(all day)",
+                                    "(tüm gün)",
+                                    "(весь день)",
+                                ))
+                                .font(FontId::proportional(10.5))
+                                .color(muted_text(theme_mode)),
+                            );
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
             });
 
             ui.add_space(8.0);
@@ -435,6 +536,12 @@ impl SettingsView {
                 if ui.checkbox(&mut reg_auto, strings.opt_autostart).changed() {
                     self.autostart_reg = reg_auto;
                     let _ = autostart::set_registry_autostart(reg_auto, settings.start_minimized);
+                    // Registry and Task Scheduler autostart must not both be
+                    // active: Windows would launch two copies at logon.
+                    if reg_auto && self.autostart_task_service {
+                        let _ = autostart::unregister_task_scheduler();
+                        self.autostart_task_service = autostart::is_task_scheduler_enabled();
+                    }
                 }
 
                 // Start minimized
@@ -465,7 +572,11 @@ impl SettingsView {
                         ui.label(RichText::new(strings.service_active).color(Color32::from_rgb(90, 215, 120)));
                     } else {
                         if ui.button(RichText::new(strings.opt_task_scheduler).color(accent)).clicked() {
-                            let _ = autostart::register_task_scheduler(settings.start_minimized);
+                            if autostart::register_task_scheduler(settings.start_minimized).is_ok() && self.autostart_reg {
+                                // Keep a single autostart mechanism active.
+                                let _ = autostart::set_registry_autostart(false, settings.start_minimized);
+                                self.autostart_reg = false;
+                            }
                             self.autostart_task_service = autostart::is_task_scheduler_enabled();
                         }
                         ui.label(RichText::new(strings.service_inactive).color(Color32::from_rgb(130, 145, 165)));
@@ -1021,6 +1132,216 @@ impl SettingsView {
                             Err(e) => (format!("✖ {} — {}", prx, e), Color32::from_rgb(255, 105, 105)),
                         };
                         ui.label(RichText::new(txt).font(FontId::proportional(10.5)).color(col));
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // ─── 9. PC CONNECTION (phone controls this PC) ───
+            ThemeEngine::card_frame(theme_mode, &colors).show(ui, |ui| {
+                let muted = muted_text(theme_mode);
+                ui.label(
+                    RichText::new(strings.pick(
+                        "📱 PC Connection",
+                        "📱 PC Bağlantısı",
+                        "📱 Подключение к ПК",
+                    ))
+                    .font(FontId::proportional(14.5))
+                    .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Let the SupBoost phone app control this PC. The PC runs a TLS server; pair once with the code below.",
+                        "SupBoost telefon uygulamasının bu PC'yi yönetmesine izin ver. PC bir TLS sunucusu çalıştırır; aşağıdaki kodla bir kez eşleştir.",
+                        "Разрешить приложению SupBoost на телефоне управлять этим ПК. ПК запускает TLS-сервер; сопряжение по коду ниже.",
+                    ))
+                    .font(FontId::proportional(11.0))
+                    .color(muted),
+                );
+                ui.add_space(6.0);
+
+                ui.checkbox(
+                    &mut settings.remote_host_enabled,
+                    RichText::new(strings.pick(
+                        "Enable phone remote control",
+                        "Telefondan uzaktan yönetimi aç",
+                        "Включить удалённое управление",
+                    ))
+                    .font(FontId::proportional(12.0)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(strings.pick("Port:", "Port:", "Порт:"))
+                            .font(FontId::proportional(11.5)),
+                    );
+                    let mut port = settings.remote_host_port as u32;
+                    if ui
+                        .add(egui::DragValue::new(&mut port).speed(1.0).range(1024..=65535))
+                        .changed()
+                    {
+                        settings.remote_host_port = port as u16;
+                    }
+                    ui.checkbox(
+                        &mut settings.remote_host_confirm_destructive,
+                        RichText::new(strings.pick(
+                            "Ask before destructive actions",
+                            "Yıkıcı işlemlerde onay sor",
+                            "Спрашивать перед опасными действиями",
+                        ))
+                        .font(FontId::proportional(11.5)),
+                    );
+                });
+
+                let status = crate::remote_host::status();
+                ui.add_space(4.0);
+                if let Some(error) = &status.last_error {
+                    ui.label(
+                        RichText::new(format!("⚠ {error}"))
+                            .font(FontId::proportional(11.0))
+                            .color(Color32::from_rgb(255, 110, 100)),
+                    );
+                }
+                if status.enabled {
+                    if status.running {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Server running",
+                                "Sunucu çalışıyor",
+                                "Сервер работает",
+                            ))
+                            .font(FontId::proportional(11.5))
+                            .color(Color32::from_rgb(80, 225, 130)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Server starting…",
+                                "Sunucu başlıyor…",
+                                "Сервер запускается…",
+                            ))
+                            .font(FontId::proportional(11.5))
+                            .color(Color32::from_rgb(255, 200, 80)),
+                        );
+                    }
+                    if let Some(code) = &status.pair_code {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(strings.pick(
+                                    "Pairing code:",
+                                    "Eşleştirme kodu:",
+                                    "Код сопряжения:",
+                                ))
+                                .font(FontId::proportional(12.0)),
+                            );
+                            ui.label(
+                                RichText::new(code)
+                                    .font(FontId::monospace(20.0))
+                                    .strong()
+                                    .color(accent),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}:{:02}",
+                                    status.pair_seconds_left / 60,
+                                    status.pair_seconds_left % 60
+                                ))
+                                .font(FontId::proportional(10.5))
+                                .color(muted),
+                            );
+                        });
+                    }
+                    if ui
+                        .button(
+                            RichText::new(strings.pick(
+                                "New pairing code",
+                                "Yeni eşleştirme kodu",
+                                "Новый код сопряжения",
+                            ))
+                            .font(FontId::proportional(11.5)),
+                        )
+                        .clicked()
+                    {
+                        crate::remote_host::rotate_pair_code();
+                    }
+                    if let Some(fingerprint) = &status.fingerprint {
+                        ui.label(
+                            RichText::new(format!(
+                                "TLS: {}",
+                                crate::remote::format_fingerprint(fingerprint)
+                            ))
+                            .font(FontId::monospace(10.0))
+                            .color(muted),
+                        );
+                    }
+                    if !status.lan_addrs.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                strings.pick("Address:", "Adres:", "Адрес:"),
+                                status.lan_addrs.join(", ")
+                            ))
+                            .font(FontId::monospace(10.0))
+                            .color(muted),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("ID: {}", status.server_id))
+                            .font(FontId::monospace(10.0))
+                            .color(muted),
+                    );
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "If the phone cannot connect over Wi-Fi, allow SupBoost through Windows Firewall (TCP inbound on this port).",
+                            "Telefon Wi-Fi üzerinden bağlanamıyorsa Windows Güvenlik Duvarı'nda SupBoost'a izin ver (bu portta TCP gelen).",
+                            "Если телефон не подключается по Wi-Fi, разрешите SupBoost в брандмауэре Windows (входящий TCP на этом порту).",
+                        ))
+                        .font(FontId::proportional(10.0))
+                        .color(muted),
+                    );
+                    ui.add_space(4.0);
+                    if status.devices.is_empty() {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "No paired phones yet.",
+                                "Henüz eşleşmiş telefon yok.",
+                                "Нет сопряжённых телефонов.",
+                            ))
+                            .font(FontId::proportional(11.0))
+                            .color(muted),
+                        );
+                    } else {
+                        let mut revoke: Option<String> = None;
+                        let mut trust_change: Option<(String, bool)> = None;
+                        for device in &status.devices {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("📱 {} ({})", device.name, device.id))
+                                        .font(FontId::proportional(11.0)),
+                                );
+                                let label = if device.trusted {
+                                    strings.pick("trusted", "güvenilir", "доверенный")
+                                } else {
+                                    strings.pick("not trusted", "güvenilir değil", "не доверенный")
+                                };
+                                if ui.small_button(label).clicked() {
+                                    trust_change = Some((device.id.clone(), !device.trusted));
+                                }
+                                if ui
+                                    .small_button(strings.pick("Revoke", "Kaldır", "Отозвать"))
+                                    .clicked()
+                                {
+                                    revoke = Some(device.id.clone());
+                                }
+                            });
+                        }
+                        if let Some((id, trusted)) = trust_change {
+                            crate::remote_host::set_device_trusted(&id, trusted);
+                        }
+                        if let Some(id) = revoke {
+                            crate::remote_host::revoke_device(&id);
+                        }
                     }
                 }
             });

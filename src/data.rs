@@ -639,6 +639,13 @@ pub struct AppSettings {
     pub process_priority: String,
     #[serde(default)]
     pub prevent_sleep: bool,
+    // --- Gece Düşük Performans Modu ---
+    #[serde(default)]
+    pub low_perf_night_enabled: bool,
+    #[serde(default = "default_low_perf_start_min")]
+    pub low_perf_start_min: u32,
+    #[serde(default = "default_low_perf_end_min")]
+    pub low_perf_end_min: u32,
     #[serde(default)]
     pub discord_webhook_url: String,
     #[serde(default = "default_true")]
@@ -709,6 +716,17 @@ pub struct AppSettings {
     pub scheduled_autosell_enabled: bool,
     #[serde(default = "default_sched_autosell_hour")]
     pub scheduled_autosell_hour: u8,
+    // --- Phone -> PC remote control (PC acts as the server) ---
+    #[serde(default)]
+    pub remote_host_enabled: bool,
+    #[serde(default = "default_remote_host_port")]
+    pub remote_host_port: u16,
+    #[serde(default = "default_true")]
+    pub remote_host_confirm_destructive: bool,
+}
+
+fn default_remote_host_port() -> u16 {
+    8765
 }
 
 fn default_startup_delay_secs() -> u64 {
@@ -819,6 +837,14 @@ fn default_scheduler_end() -> u8 {
     9
 }
 
+fn default_low_perf_start_min() -> u32 {
+    23 * 60
+}
+
+fn default_low_perf_end_min() -> u32 {
+    8 * 60
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -876,6 +902,9 @@ impl Default for AppSettings {
             keyboard_shortcuts_enabled: true,
             process_priority: default_process_priority(),
             prevent_sleep: false,
+            low_perf_night_enabled: false,
+            low_perf_start_min: default_low_perf_start_min(),
+            low_perf_end_min: default_low_perf_end_min(),
             discord_webhook_url: String::new(),
             discord_notify_cards: true,
             discord_notify_errors: true,
@@ -909,6 +938,9 @@ impl Default for AppSettings {
             scheduled_consolidate_hour: default_sched_consolidate_hour(),
             scheduled_autosell_enabled: false,
             scheduled_autosell_hour: default_sched_autosell_hour(),
+            remote_host_enabled: false,
+            remote_host_port: default_remote_host_port(),
+            remote_host_confirm_destructive: true,
         }
     }
 }
@@ -1009,7 +1041,18 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
+        // Bump the remote settings revision only when the settings actually
+        // changed, so periodic status saves do not make the phone reload.
+        let previous = get_global_settings();
+        let changed = serde_json::to_string(&previous).ok()
+            != serde_json::to_string(&self.settings).ok();
         update_global_settings(&self.settings);
+        if changed {
+            crate::remote_host::bump_settings_rev();
+        }
+        // Start, stop or re-bind the phone -> PC server to match the saved
+        // settings. Idempotent and never blocks.
+        crate::remote_host::apply_settings(&self.settings);
         let path = Self::config_path();
 
         // Mevcut config'in yedeğini al (.bak)

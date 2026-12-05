@@ -5,6 +5,7 @@ pub mod components;
 pub mod dashboard;
 pub mod inventory;
 pub mod logs;
+pub mod mobile;
 pub mod modals;
 pub mod settings;
 pub mod sidebar;

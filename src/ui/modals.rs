@@ -328,6 +328,7 @@ impl ModalManager {
                         }
                     } else {
                         let bullets = [
+                            "• v1.5.2: Added Mobile Connection — pair with SupBoost Android over TLS with certificate pinning, manage phone accounts, edit phone settings and import PC accounts.",
                             "• v1.5.1: Added Active Steam Market Listings Manager ('My Listings') with 1-click Cancel & Auto-Reprice Undercut, plus Auto-Friend Alts <-> Main automation.",
                             "• v1.5.1: Fixed HTTP 429 / 401 inventory & market price rate-limits with global pacing gates (2.8s inventory / 3.1s market), exponential backoff, and authenticated inventory cookies.",
                             "• v1.5.1: Live Changelogs viewer now syncs release notes & CHANGELOG.md directly from GitHub.",

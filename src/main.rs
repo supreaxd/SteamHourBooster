@@ -21,6 +21,8 @@ mod system_priority;
 mod discord;
 mod account_health;
 mod qr_auth;
+mod remote;
+mod remote_host;
 mod steam;
 mod telegram;
 mod trade_rules;
@@ -36,6 +38,11 @@ fn main() -> eframe::Result<()> {
     crate::updater::cleanup_old_executable();
     let args: Vec<String> = std::env::args().collect();
     let config = crate::data::AppConfig::load();
+
+    // Keep the Windows autostart entry pointing at this executable and remove
+    // any legacy duplicate registration before the UI starts.
+    crate::autostart::sync_autostart_on_startup(config.settings.start_minimized);
+
     let start_minimized = args.iter().any(|arg| arg == "--minimized" || arg == "--tray" || arg == "--background")
         || config.settings.start_minimized;
 

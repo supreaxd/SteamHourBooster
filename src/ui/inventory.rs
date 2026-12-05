@@ -7,8 +7,9 @@ use crate::i18n::Strings;
 use crate::inventory::{
     auto_reprice_undercut_listings, calculate_seller_receives, cancel_market_listing,
     fetch_detailed_inventory, fetch_my_market_listings, find_auto_sell_candidates,
-    get_cached_detailed_inventory, get_price_history_stats, get_price_refresh_progress,
-    refresh_inventory_prices_for_account, run_smart_auto_sell_for_account, ActiveMarketListing,
+    get_cached_detailed_inventory, get_listing_price_progress, get_price_history_stats,
+    get_price_refresh_progress, market_rate_limit_minutes_remaining,
+    run_smart_auto_sell_for_account, ActiveMarketListing,
 };
 use crate::ui::components::{muted_text, prism_filter_pill, prism_primary_button};
 use crate::ui::theme::ThemeEngine;
@@ -41,7 +42,6 @@ pub struct InventoryView {
     pub search_query: String,
     pub marketable_only: bool,
     pub is_refreshing: Arc<AtomicBool>,
-    pub is_refreshing_prices: Arc<AtomicBool>,
     pub is_auto_selling: Arc<AtomicBool>,
     pub is_loading_listings: Arc<AtomicBool>,
     pub active_listings: Arc<Mutex<Vec<ActiveMarketListing>>>,
@@ -62,7 +62,6 @@ impl InventoryView {
             search_query: String::new(),
             marketable_only: true,
             is_refreshing: Arc::new(AtomicBool::new(false)),
-            is_refreshing_prices: Arc::new(AtomicBool::new(false)),
             is_auto_selling: Arc::new(AtomicBool::new(false)),
             is_loading_listings: Arc::new(AtomicBool::new(false)),
             active_listings: Arc::new(Mutex::new(Vec::new())),
@@ -119,7 +118,8 @@ impl InventoryView {
             )
         };
 
-        let is_ref = self.is_refreshing.load(Ordering::SeqCst);
+        let price_progress = get_price_refresh_progress();
+        let is_ref = self.is_refreshing.load(Ordering::SeqCst) || price_progress.is_some();
         let cached_all = get_cached_detailed_inventory(current_steam_id);
         let marketable_cnt = cached_all.iter().filter(|i| i.marketable).count();
         let cards_cnt = cached_all.iter().filter(|i| i.app_id == 753).count();
@@ -249,10 +249,17 @@ impl InventoryView {
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                    let refresh_label = if is_ref {
-                        strings.pick("⏳ Fetching...", "⏳ Yükleniyor...", "⏳ Загрузка...")
+                    let refresh_label = if let Some((done, total)) = price_progress {
+                        format!(
+                            "⏳ {} {}/{}",
+                            strings.pick("Loading prices", "Fiyatlar yükleniyor", "Загрузка цен"),
+                            done,
+                            total
+                        )
+                    } else if is_ref {
+                        strings.pick("⏳ Fetching...", "⏳ Yükleniyor...", "⏳ Загрузка...").to_string()
                     } else {
-                        strings.btn_refresh_inventory
+                        strings.btn_refresh_inventory.to_string()
                     };
                     if ui.button(RichText::new(refresh_label).font(FontId::proportional(12.0))).clicked() && !is_ref {
                         let ref_arc = self.is_refreshing.clone();
@@ -262,40 +269,25 @@ impl InventoryView {
                         let ctx_clone = ui.ctx().clone();
                         crate::steam::get_runtime().spawn(async move {
                             let _ = fetch_detailed_inventory(sid, proxy).await;
+
+                            // fetch_detailed_inventory starts the paced price
+                            // fetcher right after parsing. Wait for it so the
+                            // first refresh actually loads prices instead of
+                            // leaving them blank.
+                            if get_price_refresh_progress().is_some() {
+                                let deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(600);
+                                while get_price_refresh_progress().is_some() {
+                                    ctx_clone.request_repaint();
+                                    if tokio::time::Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                }
+                            }
+
                             ref_arc.store(false, Ordering::SeqCst);
                             ctx_clone.request_repaint();
-                        });
-                    }
-
-                    let is_ref_prices = self.is_refreshing_prices.load(Ordering::SeqCst);
-                    let price_prog = get_price_refresh_progress();
-                    let price_btn_lbl = if let Some((done, tot)) = price_prog {
-                        format!("⏳ {} ({}/{})", strings.pick("Prices", "Fiyatlar", "Цены"), done, tot)
-                    } else if is_ref_prices {
-                        strings.pick("⏳ Updating Prices...", "⏳ Fiyatlar Çekiliyor...", "⏳ Обновление цен...").to_string()
-                    } else {
-                        strings.pick("💲 Refresh Prices", "💲 Fiyatları Yenile", "💲 Обновить цены").to_string()
-                    };
-                    if ui
-                        .button(RichText::new(price_btn_lbl).font(FontId::proportional(11.5)))
-                        .on_hover_text(strings.pick(
-                            "Force-fetch live USD prices directly from Steam Community Market",
-                            "Gerçek Steam Topluluk Pazarı fiyatlarını canlı olarak yeniden çeker",
-                            "Принудительно обновить реальные цены из Торговой площадки Steam",
-                        ))
-                        .clicked()
-                        && !is_ref_prices
-                        && price_prog.is_none()
-                    {
-                        let p_flag = self.is_refreshing_prices.clone();
-                        p_flag.store(true, Ordering::SeqCst);
-                        let sid = current_steam_id;
-                        let proxy = current_proxy.clone();
-                        let ctx_c = ui.ctx().clone();
-                        crate::steam::get_runtime().spawn(async move {
-                            refresh_inventory_prices_for_account(sid, proxy, true, Some(ctx_c.clone())).await;
-                            p_flag.store(false, Ordering::SeqCst);
-                            ctx_c.request_repaint();
                         });
                     }
 
@@ -357,6 +349,13 @@ impl InventoryView {
 
         if self.sub_tab == InvTab::MyListings {
             let loading = self.is_loading_listings.load(Ordering::SeqCst);
+            let listing_progress = get_listing_price_progress();
+            let rate_limit_mins = market_rate_limit_minutes_remaining();
+            if loading {
+                // Keep repainting so the per-item price progress is visible
+                // while the background listings fetch runs.
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+            }
             ThemeEngine::card_frame(theme_mode, colors).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -365,10 +364,17 @@ impl InventoryView {
                             .strong(),
                     );
                     ui.add_space(10.0);
-                    let ref_lbl = if loading {
-                        strings.pick("⏳ Loading...", "⏳ Yükleniyor...", "⏳ Загрузка...")
+                    let ref_lbl = if let Some((done, total)) = listing_progress {
+                        format!(
+                            "⏳ {} {}/{}",
+                            strings.pick("Loading prices", "Fiyatlar yükleniyor", "Загрузка цен"),
+                            done,
+                            total
+                        )
+                    } else if loading {
+                        strings.pick("⏳ Loading...", "⏳ Yükleniyor...", "⏳ Загрузка...").to_string()
                     } else {
-                        strings.pick("↻ Refresh My Listings", "↻ Listelemelerimi Çek", "↻ Обновить лоты")
+                        strings.pick("↻ Refresh My Listings", "↻ Listelemelerimi Çek", "↻ Обновить лоты").to_string()
                     };
                     if ui.button(ref_lbl).clicked() && !loading {
                         let flag = self.is_loading_listings.clone();
@@ -439,6 +445,36 @@ impl InventoryView {
                         ui.add_space(4.0);
                         ui.label(RichText::new(msg).font(FontId::proportional(11.5)).color(accent));
                     }
+                }
+                if let Some((done, total)) = listing_progress {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "💲 {} {}/{} · {}",
+                            strings.pick("Listed prices loading", "Liste fiyatları yükleniyor", "Загрузка цен лотов"),
+                            done,
+                            total,
+                            strings.pick("one by one, ~3.5s each", "tek tek, ~3,5 sn aralıkla", "по одной, ~3,5 с")
+                        ))
+                        .font(FontId::proportional(11.0))
+                        .color(muted),
+                    );
+                }
+                if let Some(mins) = rate_limit_mins {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "⏳ {} ~{} min",
+                            strings.pick(
+                                "Steam rate limit active — market requests paused for",
+                                "Steam fiyat limiti aktif — pazar istekleri duraklatıldı:",
+                                "Лимит Steam активен — запросы приостановлены на"
+                            ),
+                            mins
+                        ))
+                        .font(FontId::proportional(11.0))
+                        .color(Color32::from_rgb(255, 185, 65)),
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -808,7 +844,7 @@ impl InventoryView {
                                                     let gross = self.sell_strategy.compute_price(base, settings.sell_custom_offset);
                                                     let net = calculate_seller_receives(gross);
 
-                                                    ui.vertical(|ui| {
+                                                    ui.horizontal(|ui| {
                                                         ui.label(
                                                             RichText::new(format!("{}: {}", strings.pick("Price", "Fiyat", "Цена"), settings.display_currency.format_usd(gross)))
                                                                 .font(FontId::proportional(12.0))
@@ -822,11 +858,7 @@ impl InventoryView {
                                                         );
                                                     });
                                                 } else {
-                                                    ui.label(
-                                                        RichText::new(strings.pick("⏳ Pending", "⏳ Bekleniyor", "⏳ Загрузка"))
-                                                            .font(FontId::proportional(11.0))
-                                                            .color(muted),
-                                                    );
+                                                    // No price yet - show nothing (no estimated, no Pending)
                                                 }
 
                                         // Mini Price History Sparkline + % trend badge

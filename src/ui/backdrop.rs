@@ -168,6 +168,15 @@ impl Drop for DesktopBackdrop {
     fn drop(&mut self) {
         self.release();
         #[cfg(target_os = "windows")]
+        self.destroy_glass_host();
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl DesktopBackdrop {
+    /// Explicitly take and destroy the glass host window. Used on app exit to prevent
+    /// any leftover thin border/shadow from lingering on screen after close.
+    pub fn destroy_glass_host(&mut self) {
         if let Some(gh) = self.glass_hwnd.take() {
             crate::ui::theme::set_glass_host_sync(0, false);
             host_win32::destroy_glass_host_window(gh);
@@ -200,11 +209,23 @@ impl DesktopBackdrop {
                 crate::glass::set_companion_hwnd(gh, None);
             }
             crate::ui::theme::set_glass_host_sync(gh, false);
+            // Explicitly hide the glass host window so no border/shadow leaks behind
+            unsafe {
+                extern "system" {
+                    fn IsWindowVisible(hwnd: isize) -> i32;
+                    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+                }
+                const SW_HIDE: i32 = 0;
+                if IsWindowVisible(gh) != 0 {
+                    let _ = ShowWindow(gh, SW_HIDE);
+                }
+            }
         }
-        if let Some(mh) = self.main_hwnd.take() {
+        if let Some(mh) = self.main_hwnd {
             crate::glass::exclude_from_capture(mh, false);
             crate::ui::theme::sync_glass_host_now(mh);
         }
+        self.main_hwnd = None;
         self.attached = false;
         self.last_dark = None;
         self.last_lens_sent = None;

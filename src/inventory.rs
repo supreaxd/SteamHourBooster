@@ -81,9 +81,10 @@ pub fn export_card_drops_csv(path: &std::path::Path) -> Result<(), String> {
 }
 
 static INVENTORY_CACHE: OnceLock<Mutex<HashMap<u64, AccountInventoryInfo>>> = OnceLock::new();
+#[derive(Serialize, Deserialize, Clone)]
 struct CachedInventory {
     items: Vec<InventoryItem>,
-    fetched_at: Instant,
+    fetched_at: u64,
 }
 
 static DETAILED_INVENTORY_CACHE: OnceLock<Mutex<HashMap<u64, CachedInventory>>> = OnceLock::new();
@@ -101,6 +102,16 @@ fn get_detailed_cache() -> &'static Mutex<HashMap<u64, CachedInventory>> {
     DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Load inventory cache from disk on app startup. Call this once during initialization.
+pub fn init_inventory_cache_from_disk() {
+    let loaded = load_inventory_cache_from_disk();
+    if !loaded.is_empty() {
+        if let Ok(mut c) = get_detailed_cache().lock() {
+            *c = loaded;
+        }
+    }
+}
+
 pub fn get_cached_detailed_inventory(steam_id: u64) -> Vec<InventoryItem> {
     let cache = DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(c) = cache.lock() {
@@ -116,7 +127,8 @@ pub fn get_cached_detailed_inventory(steam_id: u64) -> Vec<InventoryItem> {
 pub fn set_cached_detailed_inventory(steam_id: u64, items: Vec<InventoryItem>) {
     let cache = DETAILED_INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut c) = cache.lock() {
-        c.insert(steam_id, CachedInventory { items, fetched_at: Instant::now() });
+        c.insert(steam_id, CachedInventory { items, fetched_at: current_unix_secs() });
+        let _ = save_inventory_cache_to_disk(&*c);
     }
 }
 
@@ -129,7 +141,7 @@ pub fn prune_inventory_cache() {
     if let Ok(mut c) = cache.lock() {
         if c.len() > MAX_CACHED_ACCOUNTS {
             // En eski fetched_at'ye sahip hesapları çıkar
-            let mut entries: Vec<(u64, Instant)> = c.iter()
+            let mut entries: Vec<(u64, u64)> = c.iter()
                 .map(|(sid, ci)| (*sid, ci.fetched_at))
                 .collect();
             entries.sort_by_key(|(_, t)| *t);
@@ -165,8 +177,21 @@ pub fn set_cached_active_drops(steam_id: u64, drops: Vec<ActiveDropGame>) {
 pub fn prune_caches() {
     prune_inventory_cache();
     if let Ok(mut c) = get_live_price_cache().lock() {
-        if c.len() > 400 {
-            c.clear();
+        // Never wipe fetched prices entirely: keep the most recent 5000 and
+        // only trim older entries when the cache grows very large.
+        const MAX_PRICE_CACHE: usize = 5000;
+        if c.len() > MAX_PRICE_CACHE {
+            let mut entries: Vec<((u32, String), u64)> = c
+                .iter()
+                .map(|(k, v)| (k.clone(), v.fetched_ts))
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            let keep: std::collections::HashSet<(u32, String)> = entries
+                .into_iter()
+                .take(MAX_PRICE_CACHE)
+                .map(|(k, _)| k)
+                .collect();
+            c.retain(|k, _| keep.contains(k));
         }
         c.shrink_to_fit();
     }
@@ -190,25 +215,78 @@ pub fn prune_caches() {
     }
 }
 
-/// Calculate seller received price from gross market price
-/// Steam fee formula: 5% Steam fee + 10% publisher fee = 15% fee
+/// Returns the amount the seller actually receives when the buyer pays
+/// `gross`. Steam charges a 5% Steam fee plus a 10% publisher fee, each with a
+/// minimum of $0.01. The old flat-15% estimate over-reported the seller share
+/// for cheap items: a $0.06 buyer price returns $0.04, not $0.05. Listing at
+/// the wrong cent value made "undercut" reprices land above the lowest price.
 pub fn calculate_seller_receives(gross: f64) -> f64 {
-    if gross <= 0.02 {
-        0.01
-    } else {
-        (gross / 1.15 * 100.0).round() / 100.0
-    }
+    let buyer_cents = (gross * 100.0).round().max(1.0) as u64;
+    seller_cents_for_buyer_price(buyer_cents) as f64 / 100.0
 }
 
-/// Helper to build HTTP client with optional proxy
+fn steam_fee_cents(seller_cents: u64) -> u64 {
+    let steam_fee = ((seller_cents as f64 * 0.05).floor() as u64).max(1);
+    let publisher_fee = ((seller_cents as f64 * 0.10).floor() as u64).max(1);
+    steam_fee + publisher_fee
+}
+
+/// Inverts the Steam fee formula: finds the largest seller share whose buyer
+/// price (`seller + fees`) does not exceed `buyer_cents`.
+fn seller_cents_for_buyer_price(buyer_cents: u64) -> u64 {
+    if buyer_cents <= 3 {
+        return 1;
+    }
+    let mut lo = 1u64;
+    let mut hi = buyer_cents.saturating_sub(2);
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if mid + steam_fee_cents(mid) <= buyer_cents {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// Helper to build HTTP client with optional proxy.
+///
+/// When the account has no explicit proxy configured we must bypass system /
+/// environment proxies (`HTTP_PROXY`, `HTTPS_PROXY`). On machines running a
+/// local VPN/proxy client (e.g. `127.0.0.1:18120`) reqwest silently routes
+/// Steam Market calls through that shared exit IP, which Steam answers with
+/// HTTP 429 even though the real connection works fine.
 fn build_http_client(proxy_url: Option<String>) -> reqwest::Client {
+    let custom_proxy = proxy_url
+        .as_ref()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+
+    // Steam's market anti-bot layer answers HTTP 429 when `priceoverview` is
+    // requested without an `Accept-Language` header (or with the common
+    // `en-US,en;q=0.9` value). A plain `en` value is accepted, so every
+    // request made through this client sends it. Verified against the same
+    // IP/client: en-US => 429, en => 200.
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static("en"),
+    );
+
     let mut builder = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        .default_headers(default_headers)
         .timeout(Duration::from_secs(8));
 
-    if let Some(proxy_str) = proxy_url.filter(|p| !p.trim().is_empty()) {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_str) {
-            builder = builder.proxy(proxy);
+    match custom_proxy {
+        Some(ref proxy_str) => {
+            if let Ok(proxy) = reqwest::Proxy::all(proxy_str) {
+                builder = builder.proxy(proxy);
+            }
+        }
+        None => {
+            builder = builder.no_proxy();
         }
     }
 
@@ -505,8 +583,14 @@ pub async fn fetch_detailed_inventory(steam_id: u64, proxy_url: Option<String>) 
     if !needed.is_empty() {
         let sid = steam_id;
         let p_url = proxy_url.clone();
+        // Reuse the Steam web session resolved for the inventory request so
+        // price requests are authenticated (much higher market rate limit).
+        let price_cookie = auth_pair.as_ref().map(|(_, c)| c.clone());
+        // Publish progress synchronously so the UI can immediately wait for
+        // this batch (the spawned task may start a moment later).
+        set_price_refresh_progress(Some((0, needed.len())));
         tokio::spawn(async move {
-            update_inventory_market_prices(sid, needed, p_url, None).await;
+            update_inventory_market_prices(sid, needed, p_url, price_cookie, None).await;
         });
     }
 
@@ -554,9 +638,10 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
             let marketable = desc.get("marketable").and_then(|m| m.as_i64()).unwrap_or(0) == 1;
             let tradable = desc.get("tradable").and_then(|t| t.as_i64()).unwrap_or(0) == 1;
 
-            // Extract tags for game name and item type
+            // Extract tags for game name, item type, and rarity
             let mut game_name = String::new();
             let mut item_type = "Item".to_string();
+            let mut rarity_name = String::new();
 
             if let Some(tags) = desc.get("tags").and_then(|t| t.as_array()) {
                 for tag in tags {
@@ -566,6 +651,8 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
                         game_name = loc_name.to_string();
                     } else if cat == "item_class" || cat == "Type" || cat == "cardborder" {
                         item_type = loc_name.to_string();
+                    } else if cat == "Rarity" || cat == "rarity" {
+                        rarity_name = loc_name.to_string();
                     }
                 }
             }
@@ -578,7 +665,7 @@ fn parse_inventory_json(json: &serde_json::Value, items: &mut Vec<InventoryItem>
                 };
             }
 
-            // Assign cached real Steam Market price ONLY if valid; never invent fake placeholder $0.10 / $0.05 prices
+            // Only use cached real Steam Market price - no estimated/fake prices
             let (base_price_opt, seller_receives_opt) = if let Some((p, r)) = get_cached_item_price(default_app_id, &market_hash_name) {
                 if crate::data::get_global_settings().price_history_enabled {
                     record_price(&market_hash_name, p);
@@ -618,6 +705,8 @@ struct CachedMarketPrice {
 static LIVE_PRICE_CACHE: OnceLock<Mutex<HashMap<(u32, String), CachedMarketPrice>>> = OnceLock::new();
 static PRICE_FETCH_GATE: OnceLock<tokio::sync::Mutex<Instant>> = OnceLock::new();
 static PRICE_FETCH_PROGRESS: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
+/// Progress of the "My Listings" price loading loop (done, total).
+static LISTING_PRICE_PROGRESS: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
 
 /// Fiyat geçmişi önbelleği: market_hash_name -> PriceHistory
 static PRICE_HISTORY_CACHE: OnceLock<Mutex<HashMap<String, PriceHistory>>> = OnceLock::new();
@@ -650,7 +739,7 @@ fn load_price_cache_from_disk() -> HashMap<(u32, String), CachedMarketPrice> {
         return map;
     };
     let now = current_unix_secs();
-    const TTL_SECS: u64 = 4 * 3600; // 4 hours fresh TTL
+    const TTL_SECS: u64 = 24 * 3600; // 24 hours fresh TTL
     for (k, v) in disk {
         if v.price > 0.0 && now.saturating_sub(v.fetched_ts) <= TTL_SECS {
             if let Some((app_s, hash_name)) = k.split_once('|') {
@@ -673,6 +762,35 @@ fn save_price_cache_to_disk(map: &HashMap<(u32, String), CachedMarketPrice>) {
     }
 }
 
+fn inventory_cache_path() -> std::path::PathBuf {
+    let base = if let Some(appdata) = std::env::var_os("APPDATA") {
+        std::path::PathBuf::from(appdata).join("SteamBooster")
+    } else if let Some(home) = std::env::var_os("USERPROFILE") {
+        std::path::PathBuf::from(home).join(".steambooster")
+    } else {
+        std::path::PathBuf::from(".")
+    };
+    let _ = std::fs::create_dir_all(&base);
+    base.join("inventory_cache.json")
+}
+
+fn load_inventory_cache_from_disk() -> HashMap<u64, CachedInventory> {
+    let map = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(inventory_cache_path()) else {
+        return map;
+    };
+    match serde_json::from_str::<HashMap<u64, CachedInventory>>(&raw) {
+        Ok(disk) => disk,
+        Err(_) => map,
+    }
+}
+
+fn save_inventory_cache_to_disk(map: &HashMap<u64, CachedInventory>) {
+    if let Ok(json) = serde_json::to_string(map) {
+        let _ = std::fs::write(inventory_cache_path(), json);
+    }
+}
+
 fn get_live_price_cache() -> &'static Mutex<HashMap<(u32, String), CachedMarketPrice>> {
     LIVE_PRICE_CACHE.get_or_init(|| Mutex::new(load_price_cache_from_disk()))
 }
@@ -689,6 +807,27 @@ fn set_price_refresh_progress(prog: Option<(usize, usize)>) {
     if let Ok(mut g) = PRICE_FETCH_PROGRESS.get_or_init(|| Mutex::new(None)).lock() {
         *g = prog;
     }
+}
+
+/// Progress of the "My Listings" price loading loop, shown in the UI while
+/// listings are refreshed. `None` when idle.
+pub fn get_listing_price_progress() -> Option<(usize, usize)> {
+    LISTING_PRICE_PROGRESS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+}
+
+fn set_listing_price_progress(prog: Option<(usize, usize)>) {
+    if let Ok(mut g) = LISTING_PRICE_PROGRESS.get_or_init(|| Mutex::new(None)).lock() {
+        *g = prog;
+    }
+}
+
+/// Minutes left on the shared Steam Market 429 cooldown, if one is active.
+pub fn market_rate_limit_minutes_remaining() -> Option<u64> {
+    price_rate_limit_remaining().map(|d| (d.as_secs() + 59) / 60)
 }
 
 fn get_price_history_cache() -> &'static Mutex<HashMap<String, PriceHistory>> {
@@ -740,7 +879,10 @@ pub fn get_cached_item_price(app_id: u32, market_hash_name: &str) -> Option<(f64
     let now = current_unix_secs();
     if let Ok(c) = get_live_price_cache().lock() {
         if let Some(entry) = c.get(&(app_id, market_hash_name.to_string())) {
-            if now.saturating_sub(entry.fetched_ts) <= 4 * 3600 {
+            // Keep the in-memory freshness window in sync with the on-disk
+            // cache (24h) so a refresh does not re-fetch everything and
+            // trigger Steam's rate limit again.
+            if now.saturating_sub(entry.fetched_ts) <= 24 * 3600 {
                 return Some((entry.price, entry.receives));
             }
         }
@@ -798,20 +940,66 @@ pub fn parse_usd_price(raw: &str) -> Option<f64> {
     normalized.parse::<f64>().ok().filter(|&p| p.is_finite() && p >= 0.01)
 }
 
+/// Serializes all Steam Market price requests and enforces a minimum spacing
+/// between them. Prevents the HTTP 429 storm caused by firing 10 requests at
+/// once: Steam rate-limits `priceoverview` per IP and keeps extending the
+/// block while retries keep hammering it.
 async fn pace_market_request(min_spacing: Duration) {
-    let gate = PRICE_FETCH_GATE.get_or_init(|| tokio::sync::Mutex::new(Instant::now() - Duration::from_secs(10)));
-    let mut last = gate.lock().await;
-    let elapsed = last.elapsed();
-    if elapsed < min_spacing {
-        tokio::time::sleep(min_spacing - elapsed).await;
+    let gate = PRICE_FETCH_GATE.get_or_init(|| tokio::sync::Mutex::new(Instant::now()));
+    let mut next_allowed = gate.lock().await;
+    let now = Instant::now();
+    if *next_allowed > now {
+        tokio::time::sleep(*next_allowed - now).await;
     }
-    *last = Instant::now();
+    *next_allowed = Instant::now() + min_spacing;
+}
+
+/// Pauses all market price requests for `cooldown` after Steam answers 429.
+/// A single global pause is much more effective than each item retrying with
+/// its own backoff (which is what kept the IP blocked for minutes before).
+async fn pace_market_cooldown(cooldown: Duration) {
+    let gate = PRICE_FETCH_GATE.get_or_init(|| tokio::sync::Mutex::new(Instant::now()));
+    let mut next_allowed = gate.lock().await;
+    let until = Instant::now() + cooldown;
+    if until > *next_allowed {
+        *next_allowed = until;
+    }
+}
+
+/// Steam has temporarily blocked market price requests for this IP. While
+/// this is set, no new price requests are sent at all: retrying during the
+/// block is exactly what kept extending it in earlier versions.
+static PRICE_RATE_LIMIT_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn price_rate_limit_remaining() -> Option<Duration> {
+    let lock = PRICE_RATE_LIMIT_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(until) = *guard {
+            let now = Instant::now();
+            if until > now {
+                return Some(until - now);
+            }
+            *guard = None;
+        }
+    }
+    None
+}
+
+fn mark_price_rate_limited(cooldown: Duration) {
+    let lock = PRICE_RATE_LIMIT_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        let until = Instant::now() + cooldown;
+        if (*guard).map_or(true, |current| until > current) {
+            *guard = Some(until);
+        }
+    }
 }
 
 async fn fetch_priceoverview_once(
     client: &reqwest::Client,
     app_id: u32,
     market_hash_name: &str,
+    cookie: Option<&str>,
 ) -> Result<Option<f64>, u16> {
     let url = format!(
         "https://steamcommunity.com/market/priceoverview/?country=US&currency=1&appid={}&market_hash_name={}",
@@ -819,11 +1007,20 @@ async fn fetch_priceoverview_once(
         crate::data::urlencoding_encode(market_hash_name)
     );
     let t0 = Instant::now();
-    let resp = client
+    let mut request = client
         .get(&url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .header("Accept", "application/json, text/javascript, */*; q=0.01")
-        .header("Referer", "https://steamcommunity.com/market/")
+        .header("Accept-Language", "en")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("Referer", "https://steamcommunity.com/market/");
+    // A logged-in Steam session gets a much higher market rate limit than an
+    // anonymous client. The account's steamLoginSecure cookies are already
+    // resolved for the inventory fetch, so reuse them here.
+    if let Some(c) = cookie {
+        request = request.header("Cookie", c);
+    }
+    let resp = request
         .send()
         .await
         .map_err(|_| {
@@ -858,15 +1055,21 @@ async fn fetch_histogram_prices(
     client: &reqwest::Client,
     app_id: u32,
     market_hash_name: &str,
+    cookie: Option<&str>,
 ) -> Option<(Option<f64>, Option<f64>)> {
     let listing_url = format!(
         "https://steamcommunity.com/market/listings/{}/{}",
         app_id,
         crate::data::urlencoding_encode(market_hash_name)
     );
-    let html = client
+    let mut listing_request = client
         .get(&listing_url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header("Accept-Language", "en");
+    if let Some(c) = cookie {
+        listing_request = listing_request.header("Cookie", c);
+    }
+    let html = listing_request
         .send()
         .await
         .ok()?
@@ -883,10 +1086,15 @@ async fn fetch_histogram_prices(
         "https://steamcommunity.com/market/itemordershistogram?country=US&language=english&currency=1&item_nameid={}",
         nameid
     );
-    let hist: serde_json::Value = client
+    let mut hist_request = client
         .get(&hist_url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .header("Referer", &listing_url)
+        .header("Accept-Language", "en")
+        .header("Referer", &listing_url);
+    if let Some(c) = cookie {
+        hist_request = hist_request.header("Cookie", c);
+    }
+    let hist: serde_json::Value = hist_request
         .send()
         .await
         .ok()?
@@ -908,8 +1116,9 @@ async fn fetch_histogram_fallback(
     client: &reqwest::Client,
     app_id: u32,
     market_hash_name: &str,
+    cookie: Option<&str>,
 ) -> Option<f64> {
-    let (sell_usd, buy_usd) = fetch_histogram_prices(client, app_id, market_hash_name).await?;
+    let (sell_usd, buy_usd) = fetch_histogram_prices(client, app_id, market_hash_name, cookie).await?;
     sell_usd.or(buy_usd)
 }
 
@@ -920,7 +1129,7 @@ pub async fn fetch_item_buy_order_price(
     proxy_url: Option<String>,
 ) -> Option<f64> {
     let client = build_http_client(proxy_url);
-    let (sell_usd, buy_usd) = fetch_histogram_prices(&client, app_id, market_hash_name).await?;
+    let (sell_usd, buy_usd) = fetch_histogram_prices(&client, app_id, market_hash_name, None).await?;
     buy_usd.or(sell_usd)
 }
 
@@ -940,90 +1149,155 @@ pub async fn refresh_exchange_rates_async() {
     }
 }
 
-/// Fetch real-time Steam Community Market USD price with global rate pacing, 429 cooldown retry, and histogram fallback.
+/// Fetch real-time market price for a single item by market_hash_name.
+/// Requests are paced globally (see `pace_market_request`) and a 429 puts all
+/// price requests on a shared cooldown instead of retrying every item at once.
 pub async fn fetch_market_price(market_hash_name: &str, app_id: u32, proxy_url: Option<String>) -> Option<(f64, f64)> {
+    let client = build_http_client(proxy_url);
+    fetch_market_price_with_client(&client, market_hash_name, app_id, None).await
+}
+
+/// Same as [`fetch_market_price`] but reuses an existing HTTP client so a whole
+/// inventory batch shares one keep-alive connection instead of opening a new
+/// TLS connection for every single item. `cookie` is the account's Steam web
+/// session (`steamLoginSecure`); sending it makes Steam treat the requests as
+/// logged-in market traffic instead of anonymous scraping.
+async fn fetch_market_price_with_client(
+    client: &reqwest::Client,
+    market_hash_name: &str,
+    app_id: u32,
+    cookie: Option<&str>,
+) -> Option<(f64, f64)> {
     if market_hash_name.trim().is_empty() {
         return None;
     }
+
+    // Reuse a fresh cached price (same 24h TTL as the on-disk cache)
     if let Some(cached) = get_cached_item_price(app_id, market_hash_name) {
         return Some(cached);
     }
 
-    let client = build_http_client(proxy_url);
-    let mut price_opt = None;
-    for attempt in 0..3 {
-        let spacing = if attempt == 0 {
-            Duration::from_millis(3100)
-        } else {
-            Duration::from_millis(4500)
-        };
-        pace_market_request(spacing).await;
-        match fetch_priceoverview_once(&client, app_id, market_hash_name).await {
-            Ok(Some(p)) => {
-                price_opt = Some(p);
-                break;
+    // While Steam's 429 block is active, do not send any request at all.
+    // Callers like the listings loop therefore cannot extend the block.
+    if price_rate_limit_remaining().is_some() {
+        return None;
+    }
+
+    // Only two attempts, and only for transient network/HTTP errors. A 429
+    // never retries: it aborts all price requests for 10 minutes. Hammering
+    // the endpoint during a block is what previously kept the IP blocked.
+    for attempt in 0..2u32 {
+        pace_market_request(Duration::from_millis(3500)).await;
+
+        match fetch_priceoverview_once(client, app_id, market_hash_name, cookie).await {
+            Ok(Some(price)) => {
+                let receives = calculate_seller_receives(price);
+                set_cached_item_price(app_id, market_hash_name, (price, receives));
+                record_price(market_hash_name, price);
+                return Some((price, receives));
             }
             Ok(None) => {
-                // priceoverview returned success without values -> try listing histogram once
-                price_opt = fetch_histogram_fallback(&client, app_id, market_hash_name).await;
+                // Steam responded but the item cannot be priced; histogram fallback below.
                 break;
             }
             Err(429) => {
-                let wait_secs = match attempt {
-                    0 => 22,
-                    1 => 45,
-                    _ => 0,
-                };
-                if wait_secs > 0 {
-                    logger::log_warn(&format!(
-                        "⏳ Steam Market 429 rate-limit; waiting {}s before retry ({})...",
-                        wait_secs, market_hash_name
-                    ));
-                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-                } else {
-                    price_opt = fetch_histogram_fallback(&client, app_id, market_hash_name).await;
-                }
+                mark_price_rate_limited(Duration::from_secs(600));
+                logger::log_warn(&format!(
+                    "⏳ Steam Market 429 for {} — stopping price requests for 10 minutes so the limit can expire.",
+                    market_hash_name
+                ));
+                return None;
             }
-            Err(_) => {
-                if attempt == 2 {
-                    price_opt = fetch_histogram_fallback(&client, app_id, market_hash_name).await;
+            Err(code) => {
+                logger::log_warn(&format!(
+                    "⚠ Steam Market price request failed for {} (HTTP {})",
+                    market_hash_name, code
+                ));
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    return None;
                 }
             }
         }
     }
 
-    if let Some(price) = price_opt {
+    // Histogram fallback only when Steam answered successfully but returned no
+    // price (never during a 429 block).
+    pace_market_request(Duration::from_millis(3500)).await;
+    if let Some(price) = fetch_histogram_fallback(client, app_id, market_hash_name, cookie).await {
         let receives = calculate_seller_receives(price);
         set_cached_item_price(app_id, market_hash_name, (price, receives));
-        if let Ok(c) = get_live_price_cache().lock() {
-            save_price_cache_to_disk(&c);
-        }
         record_price(market_hash_name, price);
         return Some((price, receives));
     }
+
     None
 }
 
-/// Background updater for inventory items market prices with live UI progress & cache persistence.
+/// Inventory price updater.
+///
+/// Runs requests strictly one-by-one through the shared market gate. The old
+/// implementation fired 10 concurrent requests which immediately triggered
+/// Steam 429 for every single item, so users never saw prices after refresh.
+/// Progress is published so the UI can show "prices 3/21" and prices are
+/// persisted to disk as soon as they arrive.
 pub async fn update_inventory_market_prices(
     steam_id: u64,
     needed: Vec<(u32, String)>,
     proxy_url: Option<String>,
+    cookie: Option<String>,
     ui_ctx: Option<eframe::egui::Context>,
 ) {
     let total = needed.len();
     if total == 0 {
         return;
     }
+
+    // If Steam blocked us recently, do not send a single request. This is the
+    // key to letting the block expire instead of extending it.
+    if let Some(remaining) = price_rate_limit_remaining() {
+        set_price_refresh_progress(None);
+        logger::log_warn(&format!(
+            "⏳ Steam price limit is still active for ~{}s — skipping this price batch without sending requests. Try again after it expires.",
+            remaining.as_secs()
+        ));
+        if let Some(ref ctx) = ui_ctx {
+            ctx.request_repaint();
+        }
+        return;
+    }
+
+    logger::log_info(&format!(
+        "🔄 Starting paced price fetch for {} unique items (SteamID {}, session auth: {})",
+        total,
+        steam_id,
+        if cookie.is_some() { "yes" } else { "no" }
+    ));
+
     set_price_refresh_progress(Some((0, total)));
+    if let Some(ref ctx) = ui_ctx {
+        ctx.request_repaint();
+    }
+
+    // Give the shared Steam IP rate window a short break after the inventory
+    // requests before starting market price requests.
+    pace_market_cooldown(Duration::from_secs(5)).await;
+
     let mut updated_count = 0usize;
+    let mut aborted_by_limit = false;
+
+    // One client for the whole batch: keeps the TLS/HTTP connection alive and
+    // avoids 21 separate handshakes (which also look suspicious to Steam).
+    let client = build_http_client(proxy_url.clone());
 
     for (idx, (app_id, market_hash_name)) in needed.into_iter().enumerate() {
-        set_price_refresh_progress(Some((idx + 1, total)));
-        if let Some((price, receives)) = fetch_market_price(&market_hash_name, app_id, proxy_url.clone()).await {
+        let result = fetch_market_price_with_client(&client, &market_hash_name, app_id, cookie.as_deref()).await;
+
+        if let Some((price, receives)) = result {
             if let Ok(mut cache) = get_detailed_cache().lock() {
-                if let Some(items) = cache.get_mut(&steam_id) {
-                    for it in items.items.iter_mut() {
+                if let Some(inv) = cache.get_mut(&steam_id) {
+                    for it in inv.items.iter_mut() {
                         if it.app_id == app_id && it.market_hash_name == market_hash_name {
                             it.market_price = Some(price);
                             it.user_receives = Some(receives);
@@ -1032,27 +1306,53 @@ pub async fn update_inventory_market_prices(
                 }
             }
             updated_count += 1;
+        } else if price_rate_limit_remaining().is_some() {
+            // fetch_market_price_with_client just received a 429.
+            aborted_by_limit = true;
+            set_price_refresh_progress(Some((idx + 1, total)));
             if let Some(ref ctx) = ui_ctx {
                 ctx.request_repaint();
             }
+            break;
+        }
+
+        set_price_refresh_progress(Some((idx + 1, total)));
+        if let Some(ref ctx) = ui_ctx {
+            ctx.request_repaint();
         }
     }
 
     set_price_refresh_progress(None);
+
+    // Persist both caches so prices survive an app restart and do not need to
+    // be fetched again on the next launch.
     if let Ok(c) = get_live_price_cache().lock() {
         save_price_cache_to_disk(&c);
     }
+    if let Ok(cache) = get_detailed_cache().lock() {
+        save_inventory_cache_to_disk(&*cache);
+    }
+
     if let Some(ref ctx) = ui_ctx {
         ctx.request_repaint();
     }
-    if updated_count > 0 {
+
+    if aborted_by_limit {
+        let mins = price_rate_limit_remaining()
+            .map(|d| (d.as_secs() + 59) / 60)
+            .unwrap_or(10);
+        logger::log_warn(&format!(
+            "⛔ Steam 429 rate-limit: stopped after {}/{} prices. Price requests are paused for ~{} min — refresh again after the limit expires.",
+            updated_count, total, mins
+        ));
+    } else if updated_count > 0 {
         logger::log_success(&format!(
-            "💲 Updated real-time Steam Market prices for {}/{} unique item(s) (SteamID {})",
+            "💲 Loaded real Steam Market prices for {}/{} unique item(s) (SteamID {})",
             updated_count, total, steam_id
         ));
     } else {
         logger::log_warn(&format!(
-            "⚠ Could not fetch Steam Market prices for SteamID {} (rate-limit or unmarketable).",
+            "⚠ Could not fetch Steam Market prices for SteamID {} (Steam rate-limit or unmarketable items).",
             steam_id
         ));
     }
@@ -1079,21 +1379,13 @@ pub async fn refresh_inventory_prices_for_account(
     }
     if force_refresh {
         invalidate_market_prices_for(&needed);
-        if let Ok(mut cache) = get_detailed_cache().lock() {
-            if let Some(inv) = cache.get_mut(&steam_id) {
-                for it in inv.items.iter_mut() {
-                    if it.marketable {
-                        it.market_price = None;
-                        it.user_receives = None;
-                    }
-                }
-            }
-        }
+        // Don't clear estimated prices from detailed cache - keep them as fallback.
+        // Real Steam prices will replace them when successfully fetched.
         if let Some(ref ctx) = ui_ctx {
             ctx.request_repaint();
         }
     }
-    update_inventory_market_prices(steam_id, needed, proxy_url, ui_ctx).await;
+    update_inventory_market_prices(steam_id, needed, proxy_url, None, ui_ctx).await;
 }
 
 /// Bulk sell result
@@ -1123,12 +1415,15 @@ pub async fn get_steam_web_session(
                 .unwrap_or_default()
         } else {
             reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(12))
                 .build()
                 .unwrap_or_default()
         }
     } else {
+        // Bypass system/env proxies when no account proxy is configured.
         reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(12))
             .build()
             .unwrap_or_default()
@@ -2794,6 +3089,7 @@ pub async fn test_proxy_pool(pool: Vec<String>) -> Vec<(String, Result<(u128, St
     results
 }
 
+
 #[derive(Debug, Clone)]
 pub struct IncomingGiftOffer {
     pub offer_id: String,
@@ -2992,28 +3288,165 @@ pub struct ActiveMarketListing {
     pub market_lowest_usd: Option<f64>,
 }
 
-fn decode_market_hash_from_url(url_part: &str) -> String {
-    let mut out = String::new();
-    let bytes = url_part.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b as char);
-                    i += 3;
-                    continue;
-                }
-            }
-        } else if bytes[i] == b'+' {
-            out.push(' ');
-            i += 1;
+/// Extracts active sell listings from Steam's server-rendered
+/// `/market/activelistings` page. Steam's old `mylistings/render` JSON
+/// endpoint now answers HTTP 429 to non-browser clients even after long idle
+/// periods, so the SSR payload is the reliable source.
+fn parse_active_listings_from_ssr(html: &str) -> Result<Vec<ActiveMarketListing>, String> {
+    const SSR_MARKER: &str = "id=\"valve-ssr-data\"";
+    let tag_start = html.find(SSR_MARKER).ok_or_else(|| {
+        "Steam activelistings: SSR data not found (page layout may have changed).".to_string()
+    })?;
+    let body_start = html[tag_start..]
+        .find('>')
+        .map(|i| tag_start + i + 1)
+        .ok_or_else(|| "Steam activelistings: malformed SSR script tag.".to_string())?;
+    let body_end = html[body_start..]
+        .find("</script>")
+        .map(|i| body_start + i)
+        .ok_or_else(|| "Steam activelistings: unterminated SSR script tag.".to_string())?;
+
+    let ssr: serde_json::Value = serde_json::from_str(&html[body_start..body_end])
+        .map_err(|e| format!("Steam activelistings: invalid SSR JSON: {}", e))?;
+    let query_data_str = ssr
+        .get("renderContext")
+        .and_then(|r| r.get("queryData"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Steam activelistings: renderContext.queryData missing.".to_string())?;
+    let query_data: serde_json::Value = serde_json::from_str(query_data_str)
+        .map_err(|e| format!("Steam activelistings: invalid query data: {}", e))?;
+
+    let mut out = Vec::new();
+    let queries = query_data
+        .get("queries")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Steam activelistings: listings queries missing.".to_string())?;
+
+    for query in queries {
+        let is_active = query
+            .get("queryKey")
+            .and_then(|v| v.as_array())
+            .map(|key| {
+                key.first().and_then(|v| v.as_str()) == Some("listings")
+                    && key
+                        .get(1)
+                        .and_then(|v| v.get("category"))
+                        .and_then(|v| v.as_str())
+                        == Some("active")
+            })
+            .unwrap_or(false);
+        if !is_active {
             continue;
         }
-        out.push(bytes[i] as char);
-        i += 1;
+
+        let pages = query
+            .get("state")
+            .and_then(|s| s.get("data"))
+            .and_then(|d| d.get("pages"))
+            .and_then(|p| p.as_array());
+        let Some(pages) = pages else { continue };
+
+        for page in pages {
+            let listings = page.get("listings").and_then(|l| l.as_array());
+            let Some(listings) = listings else { continue };
+
+            for entry in listings {
+                let listing = entry.get("listing");
+                let description = entry.get("description");
+
+                let listing_id = listing
+                    .and_then(|l| l.get("listingid"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if listing_id.is_empty() {
+                    continue;
+                }
+
+                let asset = listing.and_then(|l| l.get("asset"));
+                let asset_id = asset
+                    .and_then(|a| a.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let app_id = description
+                    .and_then(|d| d.get("appid"))
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| asset.and_then(|a| a.get("appid")).and_then(|v| v.as_u64()))
+                    .unwrap_or(0) as u32;
+                if app_id == 0 {
+                    continue;
+                }
+                let context_id = asset
+                    .and_then(|a| a.get("contextid"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("6")
+                    .to_string();
+                let mut name = description
+                    .and_then(|d| d.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let market_hash_name = description
+                    .and_then(|d| d.get("market_hash_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    name = market_hash_name.clone();
+                }
+
+                let cents = |key: &str| -> u64 {
+                    listing
+                        .and_then(|l| l.get(key))
+                        .and_then(|v| {
+                            v.as_str()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .or_else(|| v.as_u64())
+                        })
+                        .unwrap_or(0)
+                };
+                let currency_id = listing
+                    .and_then(|l| l.get("currencyid"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let (price_cents, fee_cents) = if currency_id == "2001" {
+                    (cents("price"), cents("fee"))
+                } else {
+                    let converted = (cents("converted_price"), cents("converted_fee"));
+                    if converted.0 + converted.1 > 0 {
+                        converted
+                    } else {
+                        (cents("price"), cents("fee"))
+                    }
+                };
+                let mut listed_price_usd = (price_cents + fee_cents) as f64 / 100.0;
+
+                let market_lowest_usd =
+                    get_cached_item_price(app_id, &market_hash_name).map(|(p, _)| p);
+                if listed_price_usd <= 0.0 {
+                    if let Some((cached_price, _)) =
+                        get_cached_item_price(app_id, &market_hash_name)
+                    {
+                        listed_price_usd = cached_price;
+                    }
+                }
+
+                out.push(ActiveMarketListing {
+                    listing_id,
+                    asset_id,
+                    app_id,
+                    context_id,
+                    name,
+                    market_hash_name,
+                    listed_price_usd,
+                    market_lowest_usd,
+                });
+            }
+        }
     }
-    clean_html_entities(&out)
+
+    Ok(out)
 }
 
 /// Fetches active Steam Community Market sell listings for the authenticated account.
@@ -3026,115 +3459,117 @@ pub async fn fetch_my_market_listings(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "QR / Steam session token required for My Listings.".to_string())?;
 
+    // Clear any stale progress from a previous (possibly interrupted) run.
+    set_listing_price_progress(None);
+
     let (session_id, steam_login_secure) = get_steam_web_session(&tok, proxy_url.as_deref()).await?;
     let cookie = format!("sessionid={}; steamLoginSecure={};", session_id, steam_login_secure);
     let client = build_http_client(proxy_url.clone());
 
-    let url = "https://steamcommunity.com/market/mylistings/render/?query=&start=0&count=100";
+    // Steam's old `/market/mylistings/render/` AJAX endpoint now returns 429
+    // to non-browser clients even after hours of idle time. The server-rendered
+    // activelistings page carries the same data and is not blocked.
+    let url = "https://steamcommunity.com/market/activelistings?count=100";
+    // The listings page itself goes through the same shared market gate, so a
+    // listings refresh can never run parallel to an inventory price batch.
+    if let Some(remaining) = price_rate_limit_remaining() {
+        let mins = (remaining.as_secs() + 59) / 60;
+        return Err(format!(
+            "Steam Market rate limit is still active (~{} min). No request was sent.",
+            mins
+        ));
+    }
+    pace_market_request(Duration::from_millis(3500)).await;
     let resp = client
         .get(url)
         .header("Cookie", &cookie)
         .header("Referer", "https://steamcommunity.com/market/")
         .send()
         .await
-        .map_err(|e| format!("Network error fetching mylistings: {}", e))?;
+        .map_err(|e| format!("Network error fetching active listings: {}", e))?;
 
     if !resp.status().is_success() {
-        return Err(format!("Steam Market mylistings HTTP {}", resp.status()));
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            mark_price_rate_limited(Duration::from_secs(600));
+            logger::log_warn(
+                "⏳ Steam Market 429 on activelistings — pausing market requests for 10 minutes.",
+            );
+            return Err("Steam Market rate limit (429). Requests paused for 10 minutes.".to_string());
+        }
+        return Err(format!("Steam Market activelistings HTTP {}", status));
     }
 
-    let json: serde_json::Value = resp
-        .json()
+    let html = resp
+        .text()
         .await
-        .map_err(|e| format!("Invalid mylistings JSON: {}", e))?;
+        .map_err(|e| format!("Invalid activelistings response: {}", e))?;
+    let mut out = parse_active_listings_from_ssr(&html)?;
 
-    let results_html = json.get("results_html").and_then(|v| v.as_str()).unwrap_or("");
-    let assets_obj = json.get("assets");
-
-    let mut out = Vec::new();
-    for block in results_html.split("RemoveMarketListing(").skip(1) {
-        let args_str = block.split(')').next().unwrap_or("");
-        let parts: Vec<String> = args_str
-            .split(',')
-            .map(|p| p.trim().trim_matches('\'').trim_matches('"').to_string())
-            .collect();
-        if parts.len() < 5 {
-            continue;
-        }
-        let listing_id = parts[1].clone();
-        let app_id: u32 = parts[2].parse().unwrap_or(0);
-        let context_id = parts[3].clone();
-        let asset_id = parts[4].clone();
-        if listing_id.is_empty() || app_id == 0 {
-            continue;
-        }
-
-        // Resolve name and market_hash_name from `assets[app_id][context_id][asset_id]`
-        let asset_meta = assets_obj
-            .and_then(|a| a.get(&app_id.to_string()))
-            .and_then(|ap| ap.get(&context_id))
-            .and_then(|cx| cx.get(&asset_id));
-
-        let mut name = asset_meta
-            .and_then(|m| m.get("name").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
-        let mut market_hash_name = asset_meta
-            .and_then(|m| m.get("market_hash_name").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
-
-        if market_hash_name.is_empty() {
-            let link_marker = format!("/market/listings/{}/", app_id);
-            if let Some(lpos) = block.find(&link_marker) {
-                let rest = &block[lpos + link_marker.len()..];
-                if let Some(endq) = rest.find('"') {
-                    market_hash_name = decode_market_hash_from_url(&rest[..endq]);
-                }
-            }
-        }
-        if name.is_empty() {
-            name = market_hash_name.clone();
-        }
-
-        // Parse buyer-facing listed price cleanly from the row price span
-        let price_raw = block
-            .split("market_listing_price_with_fee")
-            .nth(1)
-            .or_else(|| block.split("market_listing_price").nth(1))
-            .and_then(|s| s.split('>').nth(1))
-            .and_then(|s| s.split("</span>").next())
-            .unwrap_or("");
-        let listed_price_usd = parse_usd_price(price_raw).unwrap_or(0.0);
-
-        let market_lowest_usd = get_cached_item_price(app_id, &market_hash_name).map(|(p, _)| p);
-        out.push(ActiveMarketListing {
-            listing_id,
-            asset_id,
-            app_id,
-            context_id,
-            name,
-            market_hash_name,
-            listed_price_usd,
-            market_lowest_usd,
-        });
-    }
-
-    // Fetch live market lowest prices for unique listed items if not yet cached
+    // Fetch live market prices for unique listed items if not yet cached.
+    // Strictly one-by-one through the same global 3.5s gate used by the
+    // inventory prices, reusing the account's web-session cookie and a single
+    // keep-alive client. A 429 stops the whole loop instead of retrying.
     let unique_needed: Vec<(u32, String)> = out
         .iter()
-        .filter(|l| l.market_lowest_usd.is_none() && !l.market_hash_name.is_empty())
+        .filter(|l| (l.listed_price_usd == 0.0 || l.market_lowest_usd.is_none()) && !l.market_hash_name.is_empty())
         .map(|l| (l.app_id, l.market_hash_name.clone()))
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
-        .take(25)
         .collect();
-    for (aid, mhn) in unique_needed {
-        if let Some((live_p, _)) = fetch_market_price(&mhn, aid, proxy_url.clone()).await {
-            for item in &mut out {
-                if item.app_id == aid && item.market_hash_name == mhn {
-                    item.market_lowest_usd = Some(live_p);
+    let total = unique_needed.len();
+    let mut priced = 0usize;
+    let mut aborted_by_limit = false;
+
+    if total > 0 {
+        if let Some(remaining) = price_rate_limit_remaining() {
+            let mins = (remaining.as_secs() + 59) / 60;
+            logger::log_warn(&format!(
+                "⏳ Skipping {} listing price request(s): Steam rate limit still active (~{} min).",
+                total, mins
+            ));
+        } else {
+            set_listing_price_progress(Some((0, total)));
+            // Short break after the mylistings page request so Steam sees a
+            // calm sequence instead of back-to-back requests.
+            pace_market_cooldown(Duration::from_secs(2)).await;
+
+            for (idx, (aid, mhn)) in unique_needed.into_iter().enumerate() {
+                match fetch_market_price_with_client(&client, &mhn, aid, Some(cookie.as_str())).await {
+                    Some((live_p, _)) => {
+                        priced += 1;
+                        for item in &mut out {
+                            if item.app_id == aid && item.market_hash_name == mhn {
+                                if item.listed_price_usd == 0.0 {
+                                    item.listed_price_usd = live_p;
+                                }
+                                item.market_lowest_usd = Some(live_p);
+                            }
+                        }
+                    }
+                    None => {
+                        if price_rate_limit_remaining().is_some() {
+                            aborted_by_limit = true;
+                            set_listing_price_progress(Some((idx + 1, total)));
+                            break;
+                        }
+                    }
                 }
+                set_listing_price_progress(Some((idx + 1, total)));
+            }
+            set_listing_price_progress(None);
+
+            if aborted_by_limit {
+                let mins = market_rate_limit_minutes_remaining().unwrap_or(10);
+                logger::log_warn(&format!(
+                    "⛔ Steam 429 during mylistings: priced {}/{} item(s). Market requests paused for ~{} min.",
+                    priced, total, mins
+                ));
+            } else if priced > 0 {
+                logger::log_success(&format!(
+                    "💲 Loaded live prices for {}/{} listed item(s).",
+                    priced, total
+                ));
             }
         }
     }
@@ -3564,5 +3999,59 @@ mod tests {
         assert_eq!(parse_usd_price("$1,234.56"), Some(1234.56));
         assert_eq!(parse_usd_price("0,14 USD"), Some(0.14));
         assert_eq!(parse_usd_price("--"), None);
+    }
+
+    #[test]
+    fn test_seller_receives_matches_steam_fees() {
+        // Buyer price -> seller share with 1c Steam + 1c publisher minimums.
+        assert_eq!(calculate_seller_receives(0.03), 0.01);
+        assert_eq!(calculate_seller_receives(0.04), 0.02);
+        assert_eq!(calculate_seller_receives(0.05), 0.03);
+        assert_eq!(calculate_seller_receives(0.06), 0.04);
+        assert_eq!(calculate_seller_receives(0.10), 0.08);
+        // 15% total fees apply once the percentage exceeds the 1c minimums.
+        assert_eq!(calculate_seller_receives(1.15), 1.00);
+    }
+
+    #[test]
+    fn test_parse_active_listings_from_ssr() {
+        let query_data = serde_json::json!({
+            "queries": [{
+                "queryKey": ["listings", { "category": "active" }],
+                "state": { "data": { "pages": [{
+                    "listings": [{
+                        "listing": {
+                            "listingid": "123456789",
+                            "asset": { "id": "987654321", "appid": 753, "contextid": "6" },
+                            "price": "4",
+                            "fee": "2",
+                            "currencyid": "2001"
+                        },
+                        "description": {
+                            "appid": 753,
+                            "name": "Tarhana",
+                            "market_hash_name": "1392060-:tarhana:"
+                        }
+                    }]
+                }]}}
+            }]
+        });
+        let ssr = serde_json::json!({
+            "renderContext": { "queryData": query_data.to_string() }
+        });
+        let html = format!(
+            "<html><script type=\"application/json\" id=\"valve-ssr-data\">{}</script></html>",
+            ssr
+        );
+
+        let listings = parse_active_listings_from_ssr(&html).expect("parse SSR listings");
+        assert_eq!(listings.len(), 1);
+        let l = &listings[0];
+        assert_eq!(l.listing_id, "123456789");
+        assert_eq!(l.asset_id, "987654321");
+        assert_eq!(l.app_id, 753);
+        assert_eq!(l.context_id, "6");
+        assert_eq!(l.market_hash_name, "1392060-:tarhana:");
+        assert!((l.listed_price_usd - 0.06).abs() < 0.001);
     }
 }

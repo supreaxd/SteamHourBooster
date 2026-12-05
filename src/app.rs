@@ -13,6 +13,7 @@ use crate::ui::backdrop::DesktopBackdrop;
 use crate::ui::dashboard::DashboardView;
 use crate::ui::inventory::InventoryView;
 use crate::ui::logs::LogsView;
+use crate::ui::mobile::MobileView;
 use crate::ui::modals::ModalManager;
 use crate::ui::settings::SettingsView;
 use crate::ui::sidebar::{NavTab, Sidebar, SidebarAction};
@@ -47,6 +48,7 @@ pub struct SteamBoosterApp {
     trade_balance_view: TradeBalanceView,
     accounts_view: AccountsView,
     telegram_view: BotView,
+    mobile_view: MobileView,
     settings_view: SettingsView,
     global_search: String,
 
@@ -82,6 +84,11 @@ pub struct SteamBoosterApp {
 impl SteamBoosterApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         let config = AppConfig::load();
+        // Phone -> PC remote server: start immediately if it was left enabled.
+        crate::remote_host::apply_settings(&config.settings);
+        // Önceki oturum çökmüş/zorla kapatılmışsa gece modunun değiştirdiği
+        // Windows güç planını geri yükle.
+        crate::system_priority::recover_power_scheme_on_startup();
         let next_id = config.accounts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
         let runtime_accounts: Vec<Arc<Mutex<Account>>> = config
             .accounts
@@ -103,6 +110,9 @@ impl SteamBoosterApp {
             settings.discord_notify_errors,
             settings.discord_notify_status,
         );
+
+        // Load cached inventory from disk so app opens with items immediately
+        crate::inventory::init_inventory_cache_from_disk();
 
         // Register Win32 HWND immediately so tray restore works even when started hidden
         #[cfg(target_os = "windows")]
@@ -154,7 +164,7 @@ impl SteamBoosterApp {
             let sync_ctx = cc.egui_ctx.clone();
             crate::steam::get_runtime().spawn(async move {
                 let initial_delay = sync_settings.startup_inventory_delay_secs.max(1);
-                let stagger_secs = sync_settings.startup_inventory_stagger_secs.max(1);
+                let stagger_secs = sync_settings.startup_inventory_stagger_secs.max(10);
                 tokio::time::sleep(Duration::from_secs(initial_delay)).await;
 
                 let mut targets = Vec::new();
@@ -236,6 +246,7 @@ impl SteamBoosterApp {
             trade_balance_view: TradeBalanceView::new(),
             accounts_view: AccountsView::new(),
             telegram_view: BotView::new(),
+            mobile_view: MobileView::new(cc.egui_ctx.clone()),
             settings_view: SettingsView::new(),
             global_search: String::new(),
             tray_mgr,
@@ -368,6 +379,30 @@ impl SteamBoosterApp {
                     // Hot-reload presence for the running task
                     steam::update_presence(acc_id, games, title, persona, afk);
                 }
+            }
+        }
+    }
+
+    /// Gece düşük performans penceresini uygular. Pencere içindeyken süreç
+    /// Idle/background moda alınır; pencere bitince veya ayar kapatılınca
+    /// kaydedilmiş normal öncelik geri yüklenir.
+    fn apply_night_low_perf_schedule(&mut self) {
+        let should_be_active = if self.config.settings.low_perf_night_enabled {
+            let now = chrono::Local::now();
+            let now_min = chrono::Timelike::hour(&now) * 60 + chrono::Timelike::minute(&now);
+            crate::system_priority::is_within_time_window(
+                self.config.settings.low_perf_start_min,
+                self.config.settings.low_perf_end_min,
+                now_min,
+            )
+        } else {
+            false
+        };
+
+        if should_be_active != crate::system_priority::is_low_performance_active() {
+            crate::system_priority::set_low_performance_mode(should_be_active);
+            if !should_be_active {
+                crate::system_priority::set_process_priority(&self.config.settings.process_priority);
             }
         }
     }
@@ -619,11 +654,15 @@ impl SteamBoosterApp {
 
 impl eframe::App for SteamBoosterApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.config.settings.theme_mode == ThemeMode::HyperGlass {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            let s = self.config.settings.custom_colors.surface;
-            [s[0] as f32 / 255.0, s[1] as f32 / 255.0, s[2] as f32 / 255.0, 1.0]
+        // HyperGlass/LiquidGlass needs transparent clear_color so the D3D11
+        // DirectComposition glass host window behind shows through. Other modes
+        // stay opaque to avoid desktop wallpaper leaking at the border.
+        match self.config.settings.theme_mode {
+            ThemeMode::HyperGlass => [0.0, 0.0, 0.0, 0.0],
+            _ => {
+                let s = self.config.settings.custom_colors.surface;
+                [s[0] as f32 / 255.0, s[1] as f32 / 255.0, s[2] as f32 / 255.0, 1.0]
+            }
         }
     }
 
@@ -680,6 +719,39 @@ impl eframe::App for SteamBoosterApp {
             self.window_shown = true;
         }
 
+        // Always-on-top: her karede SetWindowPos uygula.
+        // Açıkken HWND_TOPMOST, kapalıyken HWND_NOTOPMOST (aksi halde
+        // ayarı kapattığında pencere üstte kalmaya devam eder).
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = hwnd_opt {
+            use std::ffi::c_void;
+            const HWND_TOPMOST: isize = -1;
+            const HWND_NOTOPMOST: isize = -2;
+            const SWP_NOMOVE: u32 = 0x0002;
+            const SWP_NOSIZE: u32 = 0x0001;
+            const SWP_SHOWWINDOW: u32 = 0x0040;
+            extern "system" {
+                fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+                fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+            }
+            unsafe {
+                let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+                if !user32.is_null() {
+                    let p_swp = GetProcAddress(user32, b"SetWindowPos\0".as_ptr());
+                    if !p_swp.is_null() {
+                        let set_pos: unsafe extern "system" fn(isize, isize, i32, i32, i32, i32, u32) -> i32 =
+                            std::mem::transmute(p_swp);
+                        let insert_after = if self.config.settings.always_on_top {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        };
+                        let _ = set_pos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    }
+                }
+            }
+        }
+
         // Klavye kısayolları
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
             self.config.save();
@@ -701,7 +773,7 @@ impl eframe::App for SteamBoosterApp {
             ctx.request_repaint();
         }
 
-        // Sekme geçiş kısayolları (Ctrl+1..Ctrl+6)
+        // Sekme geçiş kısayolları (Ctrl+1..Ctrl+9)
         if self.config.settings.keyboard_shortcuts_enabled {
             let tab_keys = [
                 (egui::Key::Num1, NavTab::Dashboard, "1"),
@@ -712,6 +784,7 @@ impl eframe::App for SteamBoosterApp {
                 (egui::Key::Num6, NavTab::Settings, "6"),
                 (egui::Key::Num7, NavTab::Bot, "7"),
                 (egui::Key::Num8, NavTab::Logs, "8"),
+                (egui::Key::Num9, NavTab::Mobile, "9"),
             ];
             for (key, tab, key_name) in tab_keys {
                 if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(key)) {
@@ -837,9 +910,15 @@ impl eframe::App for SteamBoosterApp {
         self.sync_from_runtime();
         self.check_auto_switch_drops();
         self.check_scheduled_automation();
+        self.apply_night_low_perf_schedule();
 
+        let low_perf_active = crate::system_priority::is_low_performance_active();
         if is_minimized {
-            ctx.request_repaint_after(Duration::from_millis(1500));
+            ctx.request_repaint_after(Duration::from_millis(if low_perf_active { 5000 } else { 1500 }));
+        } else if low_perf_active {
+            // Gece modunda arayüzü saniyede 1 kareye düşürerek GPU/CPU
+            // kullanımını minimumda tut.
+            ctx.request_repaint_after(Duration::from_millis(1000));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -869,23 +948,33 @@ impl eframe::App for SteamBoosterApp {
                         }
                     }
                     crate::tray::TrayAction::Quit => {
+                        // on_exit çağrılmadan çıkıyoruz; gece modu ayarlarını
+                        // yine de açıkça geri al.
+                        crate::system_priority::set_low_performance_mode(false);
+                        crate::system_priority::set_process_priority(&self.config.settings.process_priority);
                         std::process::exit(0);
                     }
                 }
             }
         }
 
-        // Minimize to tray on close if enabled
+        // X tuşu davranışı
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.config.settings.minimize_to_tray {
+                // Tray'e küçült: UI ve cam arkaplanı gizlensin, uygulama arkaplanda devam etsin
+                // Glass host window'u yok etme, sadece gizle (tekrar açıldığında geri gelir)
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 crate::tray::hide_app_window_to_tray();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.backdrop.release();
                 if self.config.settings.auto_ram_cleanup {
                     let _ = crate::memory::optimize_memory_now();
                     self.last_ram_cleanup = Instant::now();
                 }
+            } else {
+                // Tamamen kapat: glass host window'u yok et, ekranda border bırakma
+                self.backdrop.release();
+                #[cfg(target_os = "windows")]
+                self.backdrop.destroy_glass_host();
             }
         }
 
@@ -1118,6 +1207,15 @@ impl eframe::App for SteamBoosterApp {
                         &strings,
                     );
                 }
+                NavTab::Mobile => {
+                    self.mobile_view.draw(
+                        ui,
+                        &self.runtime_accounts,
+                        &self.config.settings.custom_colors,
+                        self.config.settings.theme_mode,
+                        &strings,
+                    );
+                }
                 NavTab::Logs => {
                     LogsView::draw(
                         ui,
@@ -1215,7 +1313,12 @@ impl eframe::App for SteamBoosterApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Gece modu açıksa sistem ayarlarını açıkça geri al.
+        crate::system_priority::set_low_performance_mode(false);
+        crate::system_priority::set_process_priority(&self.config.settings.process_priority);
         self.backdrop.release();
+        #[cfg(target_os = "windows")]
+        self.backdrop.destroy_glass_host();
         for arc in &self.runtime_accounts {
             let id = arc_id(arc);
             steam::stop_boost(id, arc.clone());

@@ -34,11 +34,11 @@ impl ThemeEngine {
                 let (_win_w, content_w) = hyperglass_washes(colors.hg_surface);
                 let panel_a = (content_w * 255.0).round().clamp(0.0, 220.0) as u8;
                 v.panel_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], panel_a);
-                v.window_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 220);
+                v.window_fill = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], panel_a);
                 v.window_stroke = Stroke::NONE;
                 v.extreme_bg_color = Color32::from_rgba_unmultiplied(colors.surface[0], colors.surface[1], colors.surface[2], 95);
                 v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 12);
-                v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+                v.widgets.noninteractive.bg_stroke = Stroke::NONE;
                 v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
                 v.widgets.inactive.bg_stroke = Stroke::NONE;
                 v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 34);
@@ -74,14 +74,10 @@ impl ThemeEngine {
             let lum = (colors.surface[0] as u32 * 299 + colors.surface[1] as u32 * 587 + colors.surface[2] as u32 * 114) / 1000;
             if lum < 160 {
                 visuals.panel_fill = Color32::from_rgb(244, 246, 250);
-                visuals.window_fill = Color32::from_rgb(252, 253, 255);
+                visuals.window_fill = Color32::from_rgb(244, 246, 250);
             } else {
                 visuals.panel_fill = surface_c32;
-                visuals.window_fill = Color32::from_rgb(
-                    surface_c32.r().saturating_add(6),
-                    surface_c32.g().saturating_add(6),
-                    surface_c32.b().saturating_add(6),
-                );
+                visuals.window_fill = surface_c32;
             }
         } else {
             let lum = (colors.text[0] as u32 * 299 + colors.text[1] as u32 * 587 + colors.text[2] as u32 * 114) / 1000;
@@ -93,18 +89,14 @@ impl ThemeEngine {
             visuals.override_text_color = Some(text_c32);
             if mode == ThemeMode::Dark || mode == ThemeMode::System {
                 visuals.panel_fill = surface_c32;
-                visuals.window_fill = Color32::from_rgb(
-                    surface_c32.r().saturating_add(8),
-                    surface_c32.g().saturating_add(10),
-                    surface_c32.b().saturating_add(16),
-                );
+                visuals.window_fill = surface_c32;
                 visuals.extreme_bg_color = Color32::from_rgb(
                     surface_c32.r().saturating_sub(4),
                     surface_c32.g().saturating_sub(4),
                     surface_c32.b().saturating_sub(2),
                 );
                 visuals.window_stroke = Stroke::NONE;
-                visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(161, 161, 170, 32));
+                visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
                 visuals.widgets.inactive.bg_stroke = Stroke::NONE;
                 visuals.widgets.hovered.bg_stroke = Stroke::NONE;
                 visuals.widgets.active.bg_stroke = Stroke::NONE;

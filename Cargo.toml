@@ -1,6 +1,6 @@
 [package]
 name = "SupBoost"
-version = "1.5.1"
+version = "1.5.3"
 edition = "2021"
 
 [[bin]]
@@ -32,6 +32,13 @@ windows-sys = { version = "0.52", features = ["Win32_Storage_FileSystem"] }
 tray-icon = "0.26"
 crossbeam-channel = "0.5"
 log = "0.4"
+rustls = "0.23"
+tokio-rustls = "0.26"
+sha2 = "0.10"
+hex = "0.4"
+rcgen = "0.13"
+getrandom = "0.2"
+if-addrs = "0.15.0"
 windows-core = "0.62"
 windows-collections = "0.3"
 windows = { version = "0.62", features = [

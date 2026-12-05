@@ -1,48 +1,112 @@
-# 🚀 SupBooster v1.5.0 (Major Update — System & UI Overhaul: HyperGlass, Dashboard Stats, Inventory Sync, AutoSell, Import/Export & Sleep Guard)
+# SupBoost v1.5.3 — PC Connection, full phone control
 
-> **Languages / Diller / Языки:** **English (Main)** · [🇹🇷 Türkçe](#-türkçe-sürüm-notları-v150) · [🇷🇺 Русский](#-примечания-к-выпуску-v150)
+> **EN** · [TR](#türkçe) · [RU](#русский)
 
-Welcome to **SupBooster v1.5.0**, a **Major Update** featuring deep **system & UI architecture upgrades**: a genuine **GPU HyperGlass (D3D11 + DirectComposition + HLSL)** compositor directly behind a transparent UI, new **Dashboard Account Statistics**, full **Inventory Synchronization**, **AutoSell**, **Config Import / Export**, **Logs & Accounts CSV/TXT Export**, **Prevent Sleep** during boosting, and complete **EN / TR / RU** localization across all screens.
+## English
+
+v1.5.3 completes two-way remote control. The phone could already drive the PC;
+now the PC can also be driven **from** the phone.
+
+### Highlights
+
+- **PC Connection server:** enable it in **Settings → PC Connection**. The PC
+  listens on TCP 8765 by default (changeable) and stays off until you enable it.
+- **Pair once, then trust:** a six-digit one-time code with a 10-minute TTL,
+  a five-minute lock after five wrong attempts, and a 32-byte token encrypted
+  with Windows DPAPI. Trusted phones can be revoked from the same card.
+- **Full control:** the Android app can read status, accounts, settings and
+  logs and run start/stop/restart, health, inventory, market, trade and
+  free-game actions. Destructive actions ask for confirmation.
+- **Same secure transport:** 4-byte big-endian length + UTF-8 JSON over
+  TLS 1.2+ with SHA-256 certificate pinning (rustls, aws-lc-rs).
+- **Conflict-safe settings:** patches carry `settings_rev`; secrets are masked
+  and passwords are write-only.
+- **Localized schema:** settings labels, groups and enum options in EN/TR/RU.
+
+### Upgrading
+
+Install over 1.5.2. Existing accounts, tokens and config are kept. Remote
+control stays disabled until you turn it on. If the phone cannot reach the PC
+over Wi-Fi, allow SupBoost in Windows Firewall (inbound TCP on the chosen port)
+or use `adb reverse tcp:18765 tcp:8765` over USB.
+
+### Downloads
+
+- `SupBoost_v1.5.3.exe` (Windows x64)
+- `SupBoost-Android-1.5.9.apk` (Android 8+, arm64-v8a)
+- Source archives for the Windows, Linux and Android repositories.
 
 ---
 
-### 🎨 1. UI & System Architecture: Real HyperGlass Engine
-- **True GPU HyperGlass (`D3D11` + `DirectComposition` + `glass.hlsl`):** Replaced the old `LiquidGlass` and `Blur` modes with a real DirectComposition + D3D11 optical glass engine (`SupBoostGlass` host synchronized 1:1 with `SupBooster` while excluding the UI from screen capture so menus are never smeared).
-- **Real Edge Refraction & Sliding Sidebar Lens:** Curved Snell refraction, RGB chromatic dispersion, specular rim highlights, and a GPU sliding glass lens pill (`set_lens`) under the active sidebar item.
-- **HyperGlass Optical Controls:** Clean `0–100` sliders for **Frost**, **Tint**, **Refraction**, **Saturation**, and **Surface Wash**, plus **Reset to defaults** and **Freeze glass when unfocused** (`hg_freeze_behind`).
-- **Full EN / TR / RU Localization & Tray/Window Fixes:** Fixed `Open SupBooster` tray restore, minimized startup visibility, removed negative `$-0.00` balance formatting glitches, updated language label to `EN English`, and translated all remaining UI strings into English, Turkish, and Russian.
+## Türkçe
 
-### 📊 2. Dashboard Account Statistics & Claim Free Games
-- **Account Statistics Card:** Added live cross-account metrics directly on the Dashboard: **Total Boost Hours**, **Total Items Sold**, **Gross Earned**, **Net Earned**, and **Top Boosted Game**.
-- **Automated Free Games (+1 & Temporary 100%-Off):** Dashboard **Claim Free Games** and background auto-claimer now scan and claim both permanent `+1` Steam licenses and temporary `100%`-off promotions.
+v1.5.3 iki yönlü uzaktan yönetimi tamamlar. Telefon zaten PC'yi yönetebiliyordu;
+artık PC de telefondan yönetilebiliyor.
 
-### 🎒 3. Inventory Synchronization, AutoSell & Flexible Auto-Send
-- **Inventory Synchronization:** Full multi-page Steam inventory pagination (`more_items` / `last_assetid` up to 7,500+ items), game filtering, live market valuations, and instant refresh/sync.
-- **AutoSell & Price History:** Added **Auto-Sell** with configurable USD price threshold (`auto_sell_enabled`, `auto_sell_threshold`) and historical item price tracking (`price_history_enabled`).
-- **Separate Trade Auto-Send Modes:** Trade consolidator now offers separate checkboxes to automatically send **Trading Cards Only** (`auto_send_cards_to_main`) or **All New Inventory Items** (`auto_send_all_items_to_main`).
+### Öne çıkanlar
 
-### 🖥️ 4. System Features: Prevent Sleep, Import / Export, Logs & Accounts
-- **Prevent Sleep (`Uyku Engelleme`) & Process Priority:** Keep Windows awake (`prevent_sleep`) while boosting is active and configure process priority (`Normal`, `Below Normal`, `Idle`), plus Compact Mode, Always On Top, and RAM working-set optimization.
-- **Config Backup, Import / Export & Data Exports:** One-click Config Backup (`.bak`), **Import / Export** (`steambooster_backup.json`), **Restore Backup**, **Export Accounts CSV**, **Export Card Drops CSV**, and **Export Logs CSV / TXT** alongside Account Health status badges (`Healthy` / `Warning` / `Critical`) in Accounts.
+- **PC Bağlantısı sunucusu:** **Ayarlar → PC Bağlantısı** bölümünden açın. PC
+  varsayılan olarak TCP 8765 portunu dinler (değiştirilebilir) ve siz açana
+  kadar kapalıdır.
+- **Bir kez eşleştir, güven:** 10 dakika geçerli altı haneli tek kullanımlık
+  kod, beş hatalı denemeden sonra beş dakika kilit ve Windows DPAPI ile
+  şifrelenmiş 32 baytlık token. Güvenilen telefonlar aynı karttan kaldırılır.
+- **Tam kontrol:** Android uygulaması durumu, hesapları, ayarları ve logları
+  okuyabilir; başlat/durdur/yeniden başlat, sağlık, envanter, market, takas ve
+  ücretsiz oyun aksiyonlarını çalıştırabilir. Yıkıcı işlemler onay ister.
+- **Aynı güvenli taşıma:** TLS 1.2+ üzerinden 4 bayt big-endian uzunluk +
+  UTF-8 JSON ve SHA-256 sertifika pinleme (rustls, aws-lc-rs).
+- **Çakışmasız ayarlar:** yamalar `settings_rev` taşır; gizli alanlar maskelenir,
+  şifreler yalnızca yazılabilir.
+- **Çok dilli şema:** ayar etiketleri, grupları ve enum seçenekleri EN/TR/RU.
+
+### Yükseltme
+
+1.5.2 üzerine kurun. Mevcut hesaplar, token'lar ve yapılandırma korunur.
+Uzaktan yönetim siz açana kadar kapalı kalır. Telefon Wi-Fi üzerinden PC'ye
+ulaşamıyorsa Windows Güvenlik Duvarı'nda SupBoost'a izin verin (seçilen portta
+gelen TCP) veya USB için `adb reverse tcp:18765 tcp:8765` kullanın.
+
+### İndirmeler
+
+- `SupBoost_v1.5.3.exe` (Windows x64)
+- `SupBoost-Android-1.5.9.apk` (Android 8+, arm64-v8a)
+- Windows, Linux ve Android depolarının kaynak arşivleri.
 
 ---
 
-# 🇹🇷 Türkçe Sürüm Notları (v1.5.0 — Major Update)
+## Русский
 
-**SupBooster v1.5.0**, kapsamlı **sistem ve arayüz (UI) değişiklikleri** içeren büyük bir güncellemedir:
+v1.5.3 завершает двустороннее удалённое управление. Телефон уже мог управлять
+ПК; теперь и ПК можно управлять **с телефона**.
 
-- **Gerçek GPU HyperGlass (D3D11 + DirectComposition + `glass.hlsl`):** Eski `LiquidGlass` ve `Blur` temaları kaldırılıp yerine doğrudan GPU üzerinde kenar kırılması, renk dispersiyonu, yüzey örtüsü ve kayan kenar çubuğu lensi sunan gerçek **HyperGlass** motoru eklendi. Pencere kendi menüsünü yakalamadan tam arkasındaki masaüstünü kırar. Ayarlardaki fazladan `%` etiketleri kaldırılıp tüm metinler EN/TR/RU olarak hizalandı.
-- **Dashboard Hesap İstatistikleri & Ücretsiz Oyunlar:** Dashboard'a **Hesap İstatistikleri** kartı (Toplam Boost Saati, Toplam Satılan Eşya, Brüt/Net Kazanç, En Çok Boostlenen Oyun) ve kalıcı `+1` / geçici `%100` ücretsiz oyun alma desteği eklendi. `-0.00` bakiye görünüm hatası düzeltildi.
-- **Envanter Senkronizasyonu, AutoSell & Takas Seçenekleri:** Çok sayfalı tam envanter senkronizasyonu (`7.500+` öğe), eşik fiyatlı **AutoSell (Otomatik Satış)** + fiyat geçmişi kaydı, ve Takas bölümünde **Sadece Kartlar** / **Tüm Yeni Envanter Öğeleri** için ayrı otomatik gönderim seçenekleri eklendi.
-- **Import / Export, Logs, Accounts & Uyku Engelleme:** Ayarlar için **Yedekle / İçe Aktar (Import) / Dışa Aktar (Export) / Geri Yükle**, **Hesaplar (Accounts) CSV**, **Kart Düşüşleri CSV**, **Loglar (Logs) CSV & TXT** dışa aktarma, Hesap Sağlık durumu göstergesi, **Boost sırasında Uyku Engelleme**, İşlem Önceliği, Sistem Tepsisi (Tray) açılma ve başlangıçta küçültme düzeltmeleri eklendi.
+### Главное
 
----
+- **Сервер «Подключение к ПК»:** включите в **Настройки → Подключение к ПК**.
+  ПК слушает TCP 8765 по умолчанию (порт можно изменить) и выключен, пока вы
+  его не включите.
+- **Сопряжение один раз:** шестизначный одноразовый код на 10 минут, блокировка
+  на пять минут после пяти ошибок и 32-байтный токен, зашифрованный через
+  Windows DPAPI. Доверенные телефоны можно отозвать на той же карточке.
+- **Полный контроль:** приложение Android читает состояние, аккаунты,
+  настройки и логи и выполняет запуск/остановку/перезапуск, проверку здоровья,
+  действия с инвентарём, рынком, обменами и бесплатными играми. Опасные
+  действия требуют подтверждения.
+- **Тот же защищённый транспорт:** 4-байтная длина big-endian + UTF-8 JSON
+  поверх TLS 1.2+ с закреплением SHA-256 сертификата (rustls, aws-lc-rs).
+- **Без конфликтов настроек:** патчи содержат `settings_rev`; секреты
+  маскируются, пароли только для записи.
+- **Локализованная схема:** подписи, группы и варианты настроек на EN/TR/RU.
 
-# 🇷🇺 Примечания к выпуску (v1.5.0 — Major Update)
+### Обновление
 
-**SupBooster v1.5.0** — крупное системное обновление с переработанным интерфейсом и новыми функциями:
+Установите поверх 1.5.2. Аккаунты, токены и конфигурация сохраняются. Удалённое
+управление остаётся выключенным, пока вы его не включите. Если телефон не
+подключается по Wi-Fi, разрешите SupBoost в брандмауэре Windows (входящий TCP
+на выбранном порту) или используйте `adb reverse tcp:18765 tcp:8765` по USB.
 
-- **Настоящий GPU HyperGlass (D3D11 + DirectComposition + `glass.hlsl`):** Преломление краёв, хроматическая дисперсия, скользящая стеклянная линза на боковой панели, чистые ползунки (без лишних `%`) и заморозка фона без фокуса. Собственное меню окна полностью исключено из захвата экрана.
-- **Статистика аккаунтов на Dashboard и бесплатные игры:** Карточка статистики (часы буста, проданные предметы, валовый/чистый доход, топ-игра), исправление `$-0.00` и автоматический сбор игр `+1` / временных `100%` раздач.
-- **Синхронизация инвентаря, AutoSell и автоотправка обменов:** Полная пагинация инвентаря, **AutoSell** по порогу цены и история цен, раздельные опции автоотправки (только карточки или все новые предметы).
-- **Import / Export, Logs, Accounts и запрет сна:** Резервное копирование, импорт и экспорт настроек, экспорт аккаунтов (CSV), дропов карт (CSV) и логов (CSV/TXT), индикаторы состояния аккаунтов, **Запрет сна во время буста**, приоритет процесса и полная локализация EN / TR / RU.
+### Загрузки
+
+- `SupBoost_v1.5.3.exe` (Windows x64)
+- `SupBoost-Android-1.5.9.apk` (Android 8+, arm64-v8a)
+- Архивы исходников репозиториев Windows, Linux и Android.

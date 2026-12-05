@@ -14,6 +14,7 @@ pub enum NavTab {
     Accounts,
     Logs,
     Bot,
+    Mobile,
     Settings,
 }
 
@@ -221,6 +222,7 @@ impl Sidebar {
             let tool_tabs = [
                 (NavTab::Logs, strings.tab_logs, "☰"),
                 (NavTab::Bot, strings.tab_bot, "✈"),
+                (NavTab::Mobile, strings.tab_mobile, "📱"),
             ];
             for (tab, label, icon) in tool_tabs {
                 let is_active = *current_tab == tab;
