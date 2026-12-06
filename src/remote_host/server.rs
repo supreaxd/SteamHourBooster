@@ -369,6 +369,18 @@ fn dispatch(method: &str, params: &Value, auth: &Auth) -> Result<Value, protocol
             audit(auth, method, params);
             Ok(result)
         }
+        "accounts.import" => {
+            // Reverse transfer: a paired phone sends its Steam session tokens
+            // so the PC can adopt the same accounts without passwords.
+            require(auth, "full")?;
+            let entries = params
+                .get("accounts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| protocol::ErrorBody::new("invalid", "accounts[] is required"))?;
+            let result = accounts_import(entries)?;
+            audit(auth, method, params);
+            Ok(result)
+        }
         "accounts.update" => {
             require(auth, "accounts")?;
             let id = id_param(params)?;
@@ -631,6 +643,80 @@ fn accounts_add(params: &Value) -> Result<Value, protocol::ErrorBody> {
     }
 
     Ok(json!({"added": added, "skipped": skipped, "errors": errors}))
+}
+
+/// Adopts accounts exported by a paired phone. Entries contain a Steam session
+/// token instead of a password, so `update_account` learns the token fields and
+/// the worker can sign in without the password being known.
+fn accounts_import(entries: &[Value]) -> Result<Value, protocol::ErrorBody> {
+    let mut imported = 0_u64;
+    let mut updated = 0_u64;
+    let mut skipped = 0_u64;
+    let mut errors: Vec<Value> = Vec::new();
+
+    for entry in entries {
+        let username = entry
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if username.is_empty() {
+            skipped += 1;
+            errors.push(json!({"username": "", "error": "missing username"}));
+            continue;
+        }
+
+        let existing = service::accounts_brief().into_iter().find(|view| {
+            view.get("username")
+                .and_then(Value::as_str)
+                .map(|name| name.eq_ignore_ascii_case(&username))
+                .unwrap_or(false)
+        });
+
+        let id = if let Some(existing) = existing {
+            let Some(id) = existing.get("id").and_then(Value::as_u64) else {
+                skipped += 1;
+                continue;
+            };
+            if let Err(error) = service::update_account(id, entry) {
+                errors.push(json!({"username": username, "error": error}));
+                continue;
+            }
+            updated += 1;
+            id
+        } else {
+            match service::add_account(entry) {
+                Ok(id) => {
+                    imported += 1;
+                    id
+                }
+                Err(error) => {
+                    errors.push(json!({"username": username, "error": error}));
+                    continue;
+                }
+            }
+        };
+
+        let has_token = entry
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false);
+        if has_token {
+            if let Err(error) = service::start_account(id) {
+                errors.push(json!({"username": username, "error": error}));
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "imported": imported,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors,
+    }))
 }
 
 fn settings_put(params: &Value) -> Result<Value, protocol::ErrorBody> {

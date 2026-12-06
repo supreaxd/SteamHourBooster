@@ -442,6 +442,47 @@ pub fn update_account(id: u64, patch: &Value) -> Result<(), String> {
                 Some(afk.to_string())
             };
         }
+        // Phone transfers carry Steam session tokens instead of passwords.
+        if let Some(token) = patch.get("refresh_token").and_then(Value::as_str) {
+            let token = token.trim();
+            if !token.is_empty() && token != "********" {
+                account.refresh_token = Some(token.to_string());
+            }
+        }
+        for key in ["shared_secret", "identity_secret"] {
+            if let Some(secret) = patch.get(key).and_then(Value::as_str) {
+                let secret = secret.trim();
+                if !secret.is_empty() && secret != "********" {
+                    if key == "shared_secret" {
+                        account.shared_secret = Some(secret.to_string());
+                    } else {
+                        account.identity_secret = Some(secret.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(steam_id) = patch.get("steam_id").and_then(Value::as_u64) {
+            if steam_id > 0 {
+                account.steam_id = steam_id;
+            }
+        }
+        if let Some(name) = patch
+            .get("persona_name")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            account.persona_name = Some(name.to_string());
+        }
+        if let Some(url) = patch
+            .get("avatar_url")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            account.avatar_url = Some(url.to_string());
+        }
+        if let Some(hours) = patch.get("hours_boosted").and_then(Value::as_f64) {
+            account.hours_boosted = hours;
+        }
     }
     config.save();
 
@@ -459,6 +500,13 @@ pub fn update_account(id: u64, patch: &Value) -> Result<(), String> {
             account.preset_start_hour = saved.preset_start_hour;
             account.preset_end_hour = saved.preset_end_hour;
             account.afk_reply_custom = saved.afk_reply_custom;
+            account.refresh_token = saved.refresh_token;
+            account.shared_secret = saved.shared_secret;
+            account.identity_secret = saved.identity_secret;
+            account.steam_id = saved.steam_id;
+            account.persona_name = saved.persona_name;
+            account.avatar_url = saved.avatar_url;
+            account.hours_boosted = saved.hours_boosted;
         }
     }
     Ok(())
