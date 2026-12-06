@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.5.5 (2026-12-06)
+### Phone to PC transfer and drop scan
+- **`accounts.import`:** paired phones can push their accounts to the PC with
+  `full` scope. Steam session tokens, Guard secrets and game lists are adopted;
+  accounts are matched by username, updated in place, and started immediately.
+  Passwords are never transmitted; every import is audited.
+- **Android 1.6.2** adds the matching **Export to PC** button beside
+  **Import from PC**.
+- **Active drop scan fixed:** the badges page is requested with the account's
+  `steamLoginSecure` session, so the "card drops remaining" counter is visible
+  again instead of silently returning 0 games.
+- **Badge title parsing:** match the full `badge_title` class (not
+  `badge_title_row`) and collapse `&nbsp;`/tab runs so drop rows show the real
+  game name.
+
 ## v1.5.4 (2026-12-05)
 ### PC Connection
 - **Account transfer (PC → phone):** new `accounts.transfer` method returns

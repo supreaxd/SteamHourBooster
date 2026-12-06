@@ -1,131 +1,93 @@
-# SupBoost v1.5.4 — PC → phone account transfer
+# SupBoost v1.5.5 - Phone to PC account transfer, working drop scan
 
-> **EN** · [TR](#türkçe) · [RU](#русский)
+> **EN** | [TR](#türkçe) | [RU](#русский)
 
 ## English
 
-v1.5.4 adds **account transfer to the phone**. Accounts that live on the PC —
-including ones added by QR code that have no password — can now be copied to
-the Android app together with their Steam session tokens.
+v1.5.5 completes the account-transfer loop and fixes active card-drop scans.
 
 ### Highlights
 
-- **`accounts.transfer`:** a new PC Connection method that returns each
-  account's Steam session token, Steam Guard secrets, profile fields and game
-  list. **Passwords are never exported.**
-- **Works with QR-only accounts:** the phone logs in with the session token, so
-  no password is needed. In the phone's **PC → Accounts → Import from PC**, tap
-  Import and confirm; existing accounts are updated, new ones are added.
-- **Safe by design:** the method requires the `full` remote scope, the phone
-  asks for confirmation first, and every transfer is written to the audit log.
-- **Requires Android 1.6.0** for the import button and the localized
-  drop/error notifications that go with it.
-
-### Also in this line
-
-- **PC Connection server (1.5.3):** the PC can be driven from the phone over
-  TLS 1.2+ with SHA-256 certificate pinning; six-digit one-time pairing code,
-  DPAPI-encrypted tokens, conflict-safe settings (`settings_rev`), localized
-  EN/TR/RU schema.
-- **Mobile Connection (1.5.2):** the desktop can still drive the phone app in
-  the opposite direction.
+- **`accounts.import` (phone → PC):** a paired phone can now push its accounts
+  to this PC. The phone sends Steam **session tokens**, Guard secrets and game
+  lists through the existing TLS + pinning + pairing channel; the PC adds or
+  updates each account and starts boosting immediately. **Passwords are never
+  transmitted.**
+- **Use it from the phone:** open **PC → Accounts → Export to PC** and confirm.
+  Requires Android **1.6.2** or newer. Existing accounts are matched by
+  username and updated in place.
+- **Active drop scan fixed:** the badges page is now requested with the
+  account's `steamLoginSecure` session, which is required for Steam to render
+  the "card drops remaining" counter. Before this change the scan silently
+  found 0 games.
+- **Correct game names:** the parser matches the full `badge_title` class
+  (not `badge_title_row`) and collapses `&nbsp;`/tab runs, so drop rows show
+  the real game name instead of an empty string.
+- **Safe by design:** `accounts.import` requires the `full` remote scope and
+  every import is written to the audit log.
 
 ### Upgrading
 
-Install over 1.5.3. Existing accounts, tokens and config are kept. Remote
-control stays disabled until you enable it in **Settings → PC Connection**. If
-the phone cannot reach the PC over Wi-Fi, allow SupBoost in Windows Firewall
-(inbound TCP on the chosen port) or use `adb reverse tcp:18765 tcp:8765` over
-USB.
-
-### Downloads
-
-- `SupBoost_v1.5.4.exe` (Windows x64)
-- `SupBoost-Android-1.6.0.apk` (Android 8+, arm64-v8a)
-- Source archives for the Windows, Linux and Android repositories.
-
----
+Install over 1.5.4. Accounts, tokens, remote pairings and settings are kept.
+Phone export needs Android 1.6.2; the existing **Import from PC** flow keeps
+working with older phones.
 
 ## Türkçe
 
-v1.5.4, **telefona hesap aktarmayı** ekler. PC'deki hesaplar — QR kod ile
-eklenmiş ve şifresi olmayanlar dahil — Steam oturum anahtarlarıyla birlikte
-Android uygulamasına kopyalanabilir.
+v1.5.5 hesap aktarım döngüsünü tamamlıyor ve aktif kart düşürme taramasını
+düzeltiyor.
 
 ### Öne çıkanlar
 
-- **`accounts.transfer`:** her hesabın Steam oturum anahtarını, Steam Guard
-  secret'larını, profil alanlarını ve oyun listesini döndüren yeni PC Bağlantısı
-  metodu. **Şifreler asla dışa aktarılmaz.**
-- **QR ile eklenen hesaplar çalışır:** telefon oturum anahtarıyla giriş yapar,
-  şifre gerekmez. Telefonda **PC → Hesaplar → PC'den içe aktar** ile onaylayın;
-  mevcut hesaplar güncellenir, yenileri eklenir.
-- **Tasarım gereği güvenli:** metot `full` uzaktan izni ister, telefon önce onay
-  sorar ve her aktarım denetim kaydına yazılır.
-- **Android 1.6.0 gerekir:** içe aktarma düğmesi ve dile duyarlı düşüş/hata
-  bildirimleri bu sürümde.
+- **`accounts.import` (telefon → PC):** eşleşmiş bir telefon artık hesaplarını
+  bu PC'ye gönderebiliyor. Telefon, Steam **oturum anahtarlarını**, Guard gizli
+  anahtarlarını ve oyun listelerini mevcut TLS + pinleme + eşleştirme kanalıyla
+  yollar; PC hesabı ekler/günceller ve hemen kasma başlatır. **Şifreler asla
+  aktarılmaz.**
+- **Telefondan kullanım:** **PC → Accounts → Export to PC** ve onayla.
+  Android **1.6.2** veya üzeri gerekir. Mevcut hesaplar kullanıcı adına göre
+  eşleşir ve yerinde güncellenir.
+- **Aktif drop taraması düzeltildi:** rozet sayfası artık hesabın
+  `steamLoginSecure` oturumuyla isteniyor; Steam "kalan kart dropları"
+  sayacını yalnızca bu şekilde gösteriyor. Önceki sürümde tarama sessizce
+  0 oyun buluyordu.
+- **Doğru oyun adları:** ayrıştırıcı `badge_title` sınıfının tamamını
+  (`badge_title_row` değil) eşleştiriyor ve `&nbsp;`/sekme boşluklarını
+  temizliyor; drop satırları boş ad yerine gerçek oyun adını gösteriyor.
+- **Tasarım gereği güvenli:** `accounts.import` için `full` uzak kapsamı
+  gerekir ve her içe aktarma denetim kaydına yazılır.
 
-### Bu seride ayrıca
+### Güncelleme
 
-- **PC Bağlantısı sunucusu (1.5.3):** PC telefona TLS 1.2+ ve SHA-256 sertifika
-  pinleme ile açılır; altı haneli tek kullanımlık eşleştirme kodu, DPAPI ile
-  şifrelenmiş token'lar, çakışmasız ayarlar (`settings_rev`), EN/TR/RU şema.
-- **Mobil Bağlantı (1.5.2):** masaüstü telefon uygulamasını ters yönde yönetmeye
-  devam eder.
-
-### Yükseltme
-
-1.5.3 üzerine kurun. Mevcut hesaplar, token'lar ve yapılandırma korunur. Uzaktan
-yönetim, **Ayarlar → PC Bağlantısı** bölümünden açana kadar kapalı kalır.
-Telefon Wi-Fi üzerinden PC'ye ulaşamıyorsa Windows Güvenlik Duvarı'nda
-SupBoost'a izin verin (seçilen portta gelen TCP) veya USB için
-`adb reverse tcp:18765 tcp:8765` kullanın.
-
-### İndirmeler
-
-- `SupBoost_v1.5.4.exe` (Windows x64)
-- `SupBoost-Android-1.6.0.apk` (Android 8+, arm64-v8a)
-- Windows, Linux ve Android depolarının kaynak arşivleri.
-
----
+1.5.4 üzerine kurun. Hesaplar, anahtarlar, uzak eşleştirmeler ve ayarlar
+korunur. Telefon aktarımı için Android 1.6.2 gerekir; mevcut
+**Import from PC** akışı eski telefonlarla çalışmaya devam eder.
 
 ## Русский
 
-v1.5.4 добавляет **перенос аккаунтов на телефон**. Аккаунты с ПК — включая
-добавленные по QR-коду без пароля — теперь копируются в приложение Android
-вместе с ключами сессий Steam.
+v1.5.5 завершает цикл переноса аккаунтов и исправляет сканирование дропов.
 
 ### Главное
 
-- **`accounts.transfer`:** новый метод «Подключения к ПК», возвращающий ключ
-  сессии Steam, секреты Steam Guard, данные профиля и список игр каждого
-  аккаунта. **Пароли никогда не экспортируются.**
-- **Аккаунты из QR работают:** телефон входит по ключу сессии, пароль не нужен.
-  В приложении: **ПК → Аккаунты → Импортировать с ПК**, затем подтвердите.
-  Существующие аккаунты обновляются, новые добавляются.
-- **Безопасно по замыслу:** метод требует область `full`, телефон сначала
-  спрашивает подтверждение, а каждый перенос попадает в журнал аудита.
-- **Нужен Android 1.6.0:** кнопка импорта и локализованные уведомления о
-  дропах/ошибках появились в этой версии.
-
-### Также в этой линейке
-
-- **Сервер «Подключение к ПК» (1.5.3):** ПК управляется с телефона по TLS 1.2+
-  с закреплением SHA-256 сертификата; одноразовый код из шести цифр, токены
-  под DPAPI, настройки без конфликтов (`settings_rev`), схема EN/TR/RU.
-- **Мобильное подключение (1.5.2):** компьютер по-прежнему управляет
-  приложением телефона в обратном направлении.
+- **`accounts.import` (телефон → ПК):** сопряжённый телефон теперь может
+  отправлять свои аккаунты на этот ПК. Передаются токены сессии Steam, секреты
+  Guard и списки игр по существующему каналу TLS + pinning + сопряжение; ПК
+  добавляет или обновляет аккаунт и сразу запускает буст. **Пароли никогда не
+  передаются.**
+- **Использование с телефона:** **PC → Accounts → Export to PC** и
+  подтвердить. Требуется Android **1.6.2** или новее. Существующие аккаунты
+  сопоставляются по имени пользователя и обновляются на месте.
+- **Исправлено сканирование дропов:** страница бейджей запрашивается с
+  сессией `steamLoginSecure` аккаунта — только так Steam показывает счётчик
+  «осталось карточек». Раньше сканирование молча находило 0 игр.
+- **Правильные названия игр:** парсер сопоставляет полный класс
+  `badge_title` (а не `badge_title_row`) и убирает `&nbsp;`/табуляции, поэтому
+  строки дропов показывают настоящее название игры.
+- **Безопасность:** `accounts.import` требует область `full`, каждый импорт
+  пишется в журнал аудита.
 
 ### Обновление
 
-Установите поверх 1.5.3. Аккаунты, токены и конфигурация сохраняются.
-Удалённое управление остаётся выключенным, пока вы не включите его в
-**Настройки → Подключение к ПК**. Если телефон не подключается по Wi-Fi,
-разрешите SupBoost в брандмауэре Windows (входящий TCP на выбранном порту) или
-используйте `adb reverse tcp:18765 tcp:8765` по USB.
-
-### Загрузки
-
-- `SupBoost_v1.5.4.exe` (Windows x64)
-- `SupBoost-Android-1.6.0.apk` (Android 8+, arm64-v8a)
-- Архивы исходников репозиториев Windows, Linux и Android.
+Устанавливается поверх 1.5.4. Аккаунты, токены, сопряжения и настройки
+сохраняются. Для экспорта с телефона нужен Android 1.6.2; существующий
+**Import from PC** продолжает работать со старыми телефонами.
